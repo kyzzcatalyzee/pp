@@ -6,18 +6,21 @@ workflows:
     environment:
       xcode: 16.4
     scripts:
-    - name: Ambil kode dev asli (GT4 R-Spec, versi iOS file picker)
+    - &s0
+      name: Ambil kode dev asli (GT4 R-Spec, versi iOS file picker)
       script: |
         set -e
         git fetch --depth=1 https://github.com/sxdot/GT4-R-Spec.git 05f8678f9a3754bea3a1947fca5888ac08e66067
         git checkout --detach FETCH_HEAD
         echo "Basis sumber: sxdot/GT4-R-Spec branch ios-disc-picker 05f8678f (31 Des 2026)"
-    - name: Siapkan alat dan submodule
+    - &s1
+      name: Siapkan alat dan submodule
       script: |
         git submodule update --init --recursive
         command -v xz >/dev/null || brew install xz
         command -v cmake >/dev/null || brew install cmake
-    - name: Pilihan waktu (Auto, pagi, siang, malam)
+    - &s2
+      name: Pilihan waktu (Auto, pagi, siang, malam)
       script: |
         python3 - <<'TOD'
         import re
@@ -128,7 +131,8 @@ workflows:
             '        world_->set_lap_night(h.lap, h.laps, double(flow.lap_ms(target)) / 1000.0);\n')
         print('pilihan waktu dengan sorot lampu asli terpasang')
         TOD
-    - name: Tombol LAMP
+    - &s3
+      name: Tombol LAMP
       script: |
         python3 <<'LAMPU'
         import re
@@ -236,7 +240,8 @@ workflows:
               lambda m: m.group(0) + '\n' + m.group(1) + 'bool lamp_btn_ = false; // ours: LAMP button edge',
               'last_special member')
         LAMPU
-    - name: Lampu mati pas siang, nyala lewat tombol LAMP
+    - &s4
+      name: Lampu mati pas siang, nyala lewat tombol LAMP
       script: |
         python3 - <<'LAMPFIX'
         f = 'src/gt4r/app/race_world.cpp'
@@ -253,7 +258,8 @@ workflows:
         open(f, 'w', encoding='utf-8').write(t)
         print('tombol LAMP jalan siang dan malam')
         LAMPFIX
-    - name: Race engineer dan spotter (suara)
+    - &s5
+      name: Race engineer dan spotter (suara)
       script: |
         python3 - <<'VOICE'
         TOP = '#include <SDL3/SDL.h>\n#include <algorithm>\n#include <cmath>\n#include <cstdio>\n#include <string>\n#ifdef SDL_PLATFORM_IOS\nextern "C" void gt4r_ios_say(const char* words);\n#endif\n\nnamespace {\nvoid spotter_say(const char* words) {\n#ifdef SDL_PLATFORM_IOS\n    gt4r_ios_say(words);\n#else\n    (void)words;\n#endif\n}\n\n// ---- Ours: the race engineer and the spotter.\nbool engineer_finished = false;\nbool engineer_on = true, spotter_on = true; // Settings > Display\n// The sides with a car alongside (1 left, 2 right); a change is spoken once it has held for 150 ms.\nvoid spotter_update(int now) {\n    static int said = 0, seen = 0;\n    static Uint64 since = 0;\n    static bool warm = false;\n    if (!warm) warm = true, spotter_say("");\n    const Uint64 ms = SDL_GetTicks();\n    if (now != seen) seen = now, since = ms;\n    if (seen == said || ms - since < 150) return;\n    said = seen;\n    if (spotter_on && !engineer_finished) spotter_say(said == 3 ? "Three wide" : said == 1 ? "Car left" : said == 2 ? "Car right" : "+Clear");\n}\n\nstd::string engineer_number(double v, int places) {\n    char b[32];\n    std::snprintf(b, sizeof b, "%.*f", places, v);\n    return b;\n}\n\nstd::string engineer_time(long long ms) {\n    if (ms < 60000) return engineer_number(double(ms) / 1000.0, 3) + " seconds";\n    return std::to_string(ms / 60000) + (ms < 120000 ? " minute " : " minutes ") + engineer_number(double(ms % 60000) / 1000.0, 3) + " seconds";\n}\n\nstd::string engineer_delta(long long t, long long best) {\n    if (best <= 0 || t == best) return "";\n    return t < best ? " " + engineer_time(best - t) + " faster." : " " + engineer_time(t - best) + " slower.";\n}\n\n// Sectors are thirds of the lap by distance. `front`, `back`: the cars one place ahead and behind.\nstruct EngineerNow {\n    int lap = 0, place = 0, field = 1;\n    float progress = -1, speed = 0, length = 0; // progress: 0..1 of the lap (-1: a course without laps)\n    long long lap_ms = -1, last_ms = -1, best_ms = -1;\n    double run_time = 0;\n    bool finished = false, has_front = false, has_back = false;\n    std::string front_name;\n    float front_gap = 0, back_gap = 0;\n};\n\n// What the screen shows: the same numbers the voice says.\nstruct EngineerBoard {\n    long long ms[3] = {-1, -1, -1};\n    int mark[3] = {0, 0, 0};\n};\n\nstruct EngineerState {\n    int next = 1, lap = 0, said_place = 0, seen_place = 0;\n    long long mark1 = -1, mark2 = -1, last = -1, lap_best = -1, best[3] = {-1, -1, -1};\n    double previous = 1e30;\n    Uint64 changed = 0;\n    bool armed = false;\n    EngineerBoard board;\n};\n\nvoid engineer_sector(EngineerState& e, int i, long long t) {\n    e.board.ms[i] = t;\n    e.board.mark[i] = e.best[i] < 0 ? 0 : t < e.best[i] ? 1 : 2;\n    if (e.best[i] < 0 || t < e.best[i]) e.best[i] = t;\n}\n\nEngineerBoard engineer_update(const EngineerNow& n) {\n    static EngineerState e;\n    if (n.run_time < e.previous || n.lap < e.lap) { // a new race or a restart\n        e = EngineerState{};\n        e.last = n.last_ms, e.said_place = e.seen_place = n.place;\n        engineer_finished = false;\n    }\n    e.previous = n.run_time, e.lap = n.lap;\n    const bool racing = n.field > 1;\n    const std::string ahead = n.has_front ? " Car ahead, " + n.front_name + ", gap " + engineer_number(std::fabs(n.front_gap), 1) + " seconds." : "";\n    const std::string behind = n.has_back ? " Car behind, gap " + engineer_number(std::fabs(n.back_gap), 1) + " seconds." : "";\n    if (!n.finished) e.armed = true;\n\n    // The lap: its third sector, its time against the best, then the place and the car ahead.\n    if (n.last_ms > 0 && n.last_ms != e.last) {\n        std::string words = "+";\n        if (e.mark2 > 0 && n.last_ms > e.mark2) {\n            engineer_sector(e, 2, n.last_ms - e.mark2);\n            words += "Sector three, " + engineer_time(e.board.ms[2]) + ". ";\n        }\n        words += "Lap time, " + engineer_time(n.last_ms) + "." + engineer_delta(n.last_ms, e.lap_best);\n        if (racing && !n.finished) words += " Position " + std::to_string(n.place) + "." + ahead;\n        if (engineer_on) spotter_say(words.c_str());\n        if (e.lap_best < 0 || n.last_ms < e.lap_best) e.lap_best = n.last_ms;\n        e.last = n.last_ms, e.next = 1, e.mark1 = e.mark2 = -1, e.said_place = e.seen_place = n.place;\n        return e.board;\n    }\n\n    if (n.finished) {\n        if (e.armed && !engineer_finished && racing) {\n            const std::string place = std::to_string(n.place);\n            const std::string words = n.place <= 10\n                ? "+Yes, you finished in position " + place + ". That is a good result, great job!"\n                : "+You finished in position " + place + ". Maybe we were unlucky today. We need to improve our performance.";\n            if (engineer_on) spotter_say(words.c_str());\n            engineer_finished = true;\n        }\n        return e.board;\n    }\n\n    // Sectors one and two, the time set back to the moment the line was passed.\n    if (n.progress >= 0 && n.lap_ms > 3000 && e.next <= 2) {\n        const float line = float(e.next) / 3.0f;\n        if (n.progress >= line && n.progress < line + 0.1f) {\n            long long t = n.lap_ms;\n            if (n.speed > 5) t -= (long long)((n.progress - line) * n.length / n.speed * 1000.0f);\n            std::string words = "+";\n            if (e.next == 1) {\n                if (n.best_ms > 0 && (e.lap_best < 0 || n.best_ms < e.lap_best)) e.lap_best = n.best_ms;\n                e.board = EngineerBoard{};\n                e.mark1 = t;\n                const long long before = e.best[0];\n                engineer_sector(e, 0, t);\n                words += "Sector one, " + engineer_time(t) + "." + (racing ? ahead : engineer_delta(t, before));\n            } else {\n                e.mark2 = t;\n                if (e.mark1 > 0) {\n                    const long long before = e.best[1];\n                    engineer_sector(e, 1, t - e.mark1);\n                    words += "Sector two, " + engineer_time(e.board.ms[1]) + "." + (racing ? behind : engineer_delta(e.board.ms[1], before));\n                }\n            }\n            if (words.size() > 1) if (engineer_on) spotter_say(words.c_str());\n            ++e.next;\n        }\n    }\n\n    // A change of place, once it has held for 1.5 seconds: the new car ahead.\n    const Uint64 ms = SDL_GetTicks();\n    if (n.place != e.seen_place) e.seen_place = n.place, e.changed = ms;\n    if (racing && e.seen_place != e.said_place && ms - e.changed > 1500) {\n        e.said_place = e.seen_place;\n        std::string words = "+Position " + std::to_string(n.place) + ".";\n        words += n.place == 1 ? std::string(" You are leading.") : ahead;\n        if (engineer_on) spotter_say(words.c_str());\n    }\n    return e.board;\n}\n} // namespace\n\n'
@@ -336,7 +342,8 @@ workflows:
             "endif()\n")
         print("race engineer terpasang")
         VOICE
-    - name: Tombol ATUR kamera
+    - &s6
+      name: Tombol ATUR kamera
       script: |
         python3 - <<'CAM'
         from pathlib import Path
@@ -870,7 +877,8 @@ workflows:
         """, encoding="utf-8")
         print("komentator (balapan dan replay) terpasang")
         KOMEN
-    - name: Efek cahaya matahari
+    - &s8
+      name: Efek cahaya matahari
       script: |
         python3 - <<'SUN'
         from pathlib import Path
@@ -938,7 +946,8 @@ workflows:
         p.write_text(s.replace(mark, mark + extra), encoding="utf-8")
         print("efek cahaya matahari terpasang")
         SUN
-    - name: Setir mobil ikut belok
+    - &s9
+      name: Setir mobil ikut belok
       script: |
         python3 - <<'STEER'
         from pathlib import Path
@@ -1304,7 +1313,8 @@ workflows:
         """)
         print("setir ikut belok terpasang")
         STEER
-    - name: Pembalap badan lengkap pegang setir, gerak setir halus
+    - &s10
+      name: Pembalap badan lengkap pegang setir, gerak setir halus
       script: |
         python3 - <<'DRIVER'
         def sub(f, old, new):
@@ -1464,7 +1474,8 @@ workflows:
         sub('engine/gt3r/src/base/hitch.h', "constexpr u64 kSlowNs = 250'000'000;", "constexpr u64 kSlowNs = 60'000'000; // ours")
         print('optimasi frame drop terpasang')
         PERF
-    - name: LAMP mematikan lensa lampu juga, posisi tombol tersimpan
+    - &s12
+      name: LAMP mematikan lensa lampu juga, posisi tombol tersimpan
       script: |
         python3 - <<'LAMP2'
         def sub(path, old, new, count=1):
@@ -1547,7 +1558,8 @@ workflows:
             '    if (tod_.moving() || lap_tod_ || lamps_override_ >= 0) {\n')
         print('LAMP: lensa ikut mati, posisi tombol tersimpan')
         LAMP2
-    - name: Tangan pembalap menggenggam setir
+    - &s13
+      name: Tangan pembalap menggenggam setir
       script: |
         python3 - <<'GRIP'
         def sub(f, old, new, count=1):
@@ -1737,7 +1749,8 @@ workflows:
             'std::make_unique<DriverModels>(*ctx_, set, name, opt.frame_alpha, t_unuploaded ? &unuploaded_ : nullptr, full ? &palms : nullptr);')
         print('tangan menggenggam setir, pembalap di semua mobil mod')
         GRIP
-    - name: Tombol lampu jauh (tahan) dan ikon lampu
+    - &s14
+      name: Tombol lampu jauh (tahan) dan ikon lampu
       script: |
         python3 - <<'HIGH'
         def sub(f, old, new, count=1):
@@ -1844,7 +1857,8 @@ workflows:
         ''')
         print('tombol lampu jauh dan ikon lampu terpasang')
         HIGH
-    - name: Tangan menempel di setir dan ikut putarannya
+    - &s15
+      name: Tangan menempel di setir dan ikut putarannya
       script: |
         python3 - <<'HOLD'
         def sub(f, old, new, count=1):
@@ -1975,7 +1989,8 @@ workflows:
         ''')
         print('tangan menempel di setir, putaran setir seperti semula')
         HOLD
-    - name: Pembalap di semua mobil mod
+    - &s16
+      name: Pembalap di semua mobil mod
       script: |
         python3 - <<'ALL'
         def sub(f, old, new, count=1):
@@ -2025,7 +2040,8 @@ workflows:
         ''')
         print('pembalap untuk semua mobil mod')
         ALL
-    - name: Tangan dan lengan pembalap lebih kurus
+    - &s17
+      name: Tangan dan lengan pembalap lebih kurus
       script: |
         python3 - <<'SLIM'
         def sub(f, old, new, count=1):
@@ -2109,7 +2125,8 @@ workflows:
         ''')
         print('tangan dan lengan lebih kurus')
         SLIM
-    - name: Radar mobil (bawaan app, diatur di edit layout)
+    - &s18
+      name: Radar mobil (bawaan app, diatur di edit layout)
       script: |
         python3 - <<'RADAR'
         # Radar ala sim-racing, dari mod "GT4 Dial Proximity Radar" karya MrGarapablo (gambar dan rumus sama), jadi bawaan app.
@@ -3025,7 +3042,8 @@ workflows:
                 "ctl_.set_switches({.ghost = true, .line = true, .lights = true, .high = true, .radar = true});")
         print("radar terpasang")
         RADAR
-    - name: "HUD ACC Vrey: gambar 1 dari 3"
+    - &s19
+      name: "HUD ACC Vrey: gambar 1 dari 3"
       script: |
         mkdir -p vrey_png
         cat > vrey_png/1.b64 <<'VREY'
@@ -3890,7 +3908,8 @@ workflows:
         tQvI/e/5APR6CkrMXjJxy+zW45bqpg6r8BjT83D1IP/Ax9H+xN7zMBP3zYOCJiOTHqRu1qvGQHdfVXnNq1hluDSWInjuc5liZgRS
         rBBh2yZ5y5b0d1/zJjjEn1Cfi0RsMMmW2YGhysmed6UbW6nYqJNuVMnfLg+MuWMGa9vgbvD0VkjuJMKRQCLf7NT1PRIb24fQXH27
         VREY
-    - name: "HUD ACC Vrey: gambar 2 dari 3"
+    - &s20
+      name: "HUD ACC Vrey: gambar 2 dari 3"
       script: |
         mkdir -p vrey_png
         cat > vrey_png/2.b64 <<'VREY'
@@ -4755,7 +4774,8 @@ workflows:
         wmQk4RYbehrTu2BMnPtgr9mjdrHqkotozdyQ7ljGq2Uqyh6XatvXp+5H70EED5SpuyPdfq6n6PjT7atrMz/95vxvEqZNpc0x1Qrt
         SWb3S/3hE7YWdAK5jkighmzfTurHxF2Ujn0YZpFLu/NGeojuSHiHW7tkxgCGcwizSobjNyKgmlNKQa/adBaebgIj7D2COgzXeXJ+
         VREY
-    - name: "HUD ACC Vrey: gambar 3 dari 3"
+    - &s21
+      name: "HUD ACC Vrey: gambar 3 dari 3"
       script: |
         mkdir -p vrey_png
         cat > vrey_png/3.b64 <<'VREY'
@@ -5594,7 +5614,8 @@ workflows:
         b9iFc0Svd5ZuUGpSrXIZmG1l9TbXQjfgqngyHx7hWysGogiQlJsDcwUXH+8tt41bKD+mGRpUWVP544eT16F36l0uQ2/HAAAAtG5K
         /tODkiYAAevXC4CwDuuDSrGxxGf7AgAAAAAEWVo=
         VREY
-    - name: "HUD ACC Vrey (ditulis sebagai kode)"
+    - &s22
+      name: "HUD ACC Vrey (ditulis sebagai kode)"
       script: |
         python3 - <<'VREY'
         # HUD "ACC HUD Vrey" ditulis sebagai kode C++ di race_hud.cpp, menggantikan tampilan balap asli.
@@ -5752,6 +5773,10 @@ workflows:
                     mod_leaderboard(board, x + moved(side, x, y, w, 0), y, s);
                 };
 
+                // The speedometer, gear, tyres and pedals were drawn for a long phone screen (their right edge at 831). On a shorter
+                // one (iPhone 8, iPad) they move in from the right edge by `geser`, so that all of them stay on the screen.
+                const float geser = std::min(0.0f, 640.0f + game_area::side() - 8.0f - 831.0f);
+
                 // ---- The display, part by part, in the order drawn.
                 if (s.show_position) {
                     box(L, Top, 150, 186, 2.5f, 15.34f, 0x10B560FF); // box sep1
@@ -5783,8 +5808,8 @@ workflows:
                     text(L, Top, 92, 328, Left, "text", 40, 0xFFFFFFFF, std::string() + "LAP " + std::to_string(std::max(s.lap, 0))); // text foot_lap
                 }
                 if (s.show_meter) {
-                    text(C, Bot, 781.96f, 409.9f, Centre, "text", 127.6f, 0xFFFFFFFF, whole(speed), 29.7f); // text speed
-                    text(C, Bot, 767.33f, 392.3f, Left, "text", 57.2f, 0xFFFFFFFF, speed_unit, 18.7f); // text unit
+                    text(C, Bot, geser + 781.96f, 409.9f, Centre, "text", 127.6f, 0xFFFFFFFF, whole(speed), 29.7f); // text speed
+                    text(C, Bot, geser + 767.33f, 392.3f, Left, "text", 57.2f, 0xFFFFFFFF, speed_unit, 18.7f); // text unit
                 }
                 if (s.show_position) {
                     box(L, Top, 13.76f, 186, 135.88f, 15.34f, 0x2B2B2BFF); // box bg_row1
@@ -5811,81 +5836,81 @@ workflows:
                     box(L, Top, 13.76f, 251.36f, 135.88f, 15.34f, 0x2B2B2BFF); // box bg_cover5_top
                 }
                 if (s.show_meter) {
-                    arc(C, Bot, 762.6f, 401.76f, 51.26f, 4.4f, 42, 88, 1, 0, 1, 0xB0182066, 0x00000000); // arc zone
+                    arc(C, Bot, geser + 762.6f, 401.76f, 51.26f, 4.4f, 42, 88, 1, 0, 1, 0xB0182066, 0x00000000); // arc zone
                 }
                 if (s.show_meter && shift_lamp == 0) {
-                    arc(C, Bot, 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xF0F0F0FF, 0x00000000); // arc rev_white
+                    arc(C, Bot, geser + 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xF0F0F0FF, 0x00000000); // arc rev_white
                 }
                 if (s.show_meter && shift_lamp != 0) {
-                    arc(C, Bot, 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xEDBB17FF, 0x00000000); // arc rev_yellow
+                    arc(C, Bot, geser + 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xEDBB17FF, 0x00000000); // arc rev_yellow
                 }
                 if (s.show_meter && rpm >= red_line) {
-                    arc(C, Bot, 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xEDBB17FF, 0x00000000); // arc rev_limit
+                    arc(C, Bot, geser + 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xEDBB17FF, 0x00000000); // arc rev_limit
                 }
                 if (s.show_meter && !blink_off && rpm >= red_line) {
-                    arc(C, Bot, 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xEE1511FF, 0x00000000); // arc rev_flash
+                    arc(C, Bot, geser + 762.6f, 401.76f, 51.26f, 4.4f, -135, 88, rpm, 0, rpm_max, 0xEE1511FF, 0x00000000); // arc rev_flash
                 }
                 if (s.show_meter && std::fabs(gear - -1) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_R.png"); // picture gear_R
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_R.png"); // picture gear_R
                 }
                 if (s.show_meter && std::fabs(gear - 0) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_N.png"); // picture gear_N
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_N.png"); // picture gear_N
                 }
                 if (s.show_meter && std::fabs(gear - 1) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_1.png"); // picture gear_1
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_1.png"); // picture gear_1
                 }
                 if (s.show_meter && std::fabs(gear - 2) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_2.png"); // picture gear_2
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_2.png"); // picture gear_2
                 }
                 if (s.show_meter && std::fabs(gear - 3) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_3.png"); // picture gear_3
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_3.png"); // picture gear_3
                 }
                 if (s.show_meter && std::fabs(gear - 4) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_4.png"); // picture gear_4
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_4.png"); // picture gear_4
                 }
                 if (s.show_meter && std::fabs(gear - 5) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_5.png"); // picture gear_5
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_5.png"); // picture gear_5
                 }
                 if (s.show_meter && std::fabs(gear - 6) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_6.png"); // picture gear_6
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_6.png"); // picture gear_6
                 }
                 if (s.show_meter && std::fabs(gear - 7) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_7.png"); // picture gear_7
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_7.png"); // picture gear_7
                 }
                 if (s.show_meter && std::fabs(gear - 8) < 1e-4f) {
-                    picture(C, Bot, 726.96f, 369.2f, 30.8f, 50.6f, "gear_8.png"); // picture gear_8
+                    picture(C, Bot, geser + 726.96f, 369.2f, 30.8f, 50.6f, "gear_8.png"); // picture gear_8
                 }
                 if (s.show_meter) {
-                    text(C, Bot, 812.76f, 358.2f, Centre, "text", 61.6f, 0xFFFFFFFF, whole(rpm)); // text rpm
-                    picture(C, Bot, 608.93f, 350.5f, 41.8f, 17.6f, "weather.png"); // picture weather
+                    text(C, Bot, geser + 812.76f, 358.2f, Centre, "text", 61.6f, 0xFFFFFFFF, whole(rpm)); // text rpm
+                    picture(C, Bot, geser + 608.93f, 350.5f, 41.8f, 17.6f, "weather.png"); // picture weather
                 }
                 if (s.show_meter && lap <= 1) {
-                    picture(C, Bot, 607.06f, 375.8f, 57.2f, 81.4f, "tyres_cold.png"); // picture tyres_cold
+                    picture(C, Bot, geser + 607.06f, 375.8f, 57.2f, 81.4f, "tyres_cold.png"); // picture tyres_cold
                 }
                 if (s.show_meter && lap >= 2 && lap <= 3) {
-                    picture(C, Bot, 607.06f, 375.8f, 57.2f, 81.4f, "tyres_ok.png"); // picture tyres_ok
+                    picture(C, Bot, geser + 607.06f, 375.8f, 57.2f, 81.4f, "tyres_ok.png"); // picture tyres_ok
                 }
                 if (s.show_meter && lap >= 4) {
-                    picture(C, Bot, 607.06f, 375.8f, 57.2f, 81.4f, "tyres_hot.png"); // picture tyres_hot
+                    picture(C, Bot, geser + 607.06f, 375.8f, 57.2f, 81.4f, "tyres_hot.png"); // picture tyres_hot
                 }
                 if (s.show_meter) {
-                    picture(C, Bot, 664.26f, 385.7f, 46.2f, 48.4f, "info_icons.png"); // picture info_icons
+                    picture(C, Bot, geser + 664.26f, 385.7f, 46.2f, 48.4f, "info_icons.png"); // picture info_icons
                 }
                 if (s.show_meter && has_fuel != 0) {
-                    text(C, Bot, 679.66f, 403.3f, Left, "text", 48.4f, 0xFFFFFFFF, fuel_percent); // text fuel
+                    text(C, Bot, geser + 679.66f, 403.3f, Left, "text", 48.4f, 0xFFFFFFFF, fuel_percent); // text fuel
                 }
                 if (s.show_meter && has_fuel == 0) {
-                    text(C, Bot, 679.66f, 403.3f, Left, "text", 48.4f, 0xFFFFFFFF, "--"); // text fuel_na
+                    text(C, Bot, geser + 679.66f, 403.3f, Left, "text", 48.4f, 0xFFFFFFFF, "--"); // text fuel_na
                 }
                 if (s.show_meter && laps > 0) {
-                    text(C, Bot, 679.66f, 423.1f, Left, "text", 48.4f, 0xFFFFFFFF, filled({std::to_string(std::max(s.lap, 0)), "/", laps_word})); // text laps_a
+                    text(C, Bot, geser + 679.66f, 423.1f, Left, "text", 48.4f, 0xFFFFFFFF, filled({std::to_string(std::max(s.lap, 0)), "/", laps_word})); // text laps_a
                 }
                 if (s.show_meter && std::fabs(laps - 0) < 1e-4f) {
-                    text(C, Bot, 679.66f, 423.1f, Left, "text", 48.4f, 0xFFFFFFFF, std::to_string(std::max(s.lap, 0))); // text laps_b
+                    text(C, Bot, geser + 679.66f, 423.1f, Left, "text", 48.4f, 0xFFFFFFFF, std::to_string(std::max(s.lap, 0))); // text laps_b
                 }
                 if (s.show_meter && turbo != 0) {
-                    text(C, Bot, 679.66f, 434.1f, Left, "text", 39.6f, 0xFFFFFFFF, "Turbo:"); // text turbo_l
-                    text(C, Bot, 679.66f, 442.9f, Left, "text", 48.4f, 0xFFFFFFFF, boost_word); // text turbo_v
+                    text(C, Bot, geser + 679.66f, 434.1f, Left, "text", 39.6f, 0xFFFFFFFF, "Turbo:"); // text turbo_l
+                    text(C, Bot, geser + 679.66f, 442.9f, Left, "text", 48.4f, 0xFFFFFFFF, boost_word); // text turbo_v
                 }
                 if (s.show_position && cars > 8 && place > 6) {
                     box(L, Top, 13.76f, 256.26f, 135.88f, 15.34f, 0x2B2B2BFF); // box bg_cover5_low
@@ -6428,10 +6453,10 @@ workflows:
                     text(L, Top, 169.5f, 300.44f, Centre, "text", 58, 0xFFFFFFFF, filled({"+", gap_ahead}), 32); // text ahead_gapv_last
                 }
                 if (s.show_meter) {
-                    picture(C, Bot, 735.76f, 426.4f, 94.6f, 25.3f, "pedal_bg.png"); // picture pedal_bg
-                    bar(C, Bot, 760.4f, 427.28f, 64.02f, 7.92f, race::HudPart::Toward::Right, throttle, 0, 1, 0x19B81FFF, 0x111111FF); // bar throttle
-                    bar(C, Bot, 760.4f, 435.64f, 64.02f, 7.26f, race::HudPart::Toward::Right, brake, 0, 1, 0xE0142AFF, 0x111111FF); // bar brake
-                    picture(C, Bot, 735.76f, 350.5f, 94.6f, 101.2f, "dial_labels.png"); // picture dial_labels
+                    picture(C, Bot, geser + 735.76f, 426.4f, 94.6f, 25.3f, "pedal_bg.png"); // picture pedal_bg
+                    bar(C, Bot, geser + 760.4f, 427.28f, 64.02f, 7.92f, race::HudPart::Toward::Right, throttle, 0, 1, 0x19B81FFF, 0x111111FF); // bar throttle
+                    bar(C, Bot, geser + 760.4f, 435.64f, 64.02f, 7.26f, race::HudPart::Toward::Right, brake, 0, 1, 0xE0142AFF, 0x111111FF); // bar brake
+                    picture(C, Bot, geser + 735.76f, 350.5f, 94.6f, 101.2f, "dial_labels.png"); // picture dial_labels
                 }
                 if (s.show_position) {
                     picture(L, Top, 14, 20, 190, 66, "top_left.png"); // picture top_left
@@ -6544,4 +6569,190 @@ workflows:
     artifacts:
       - gt4r-ios-mod-unsigned.ipa
       - gt4r-ios-mod.zip
+      - build.log
+  android-mod:
+    name: android-mod
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      java: 21
+    scripts:
+    - *s0
+    - *s1
+    - *s2
+    - *s3
+    - *s4
+    - *s5
+    - *s6
+    - *s8
+    - *s9
+    - *s10
+    - name: "Optimasi frame drop (Android)"
+      script: |
+        python3 - <<'PERF'
+        def sub(f, old, new):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == 1, (f, old[:80], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        # ---- 2. The cars' reflection picture (the course drawn six ways around the car) every other frame.
+        sub('src/gt4r/app/race_world.cpp', '    if (lens_ && lens_->keep_env && v.env_ready) {\n',
+            '    if (v.env_ready && (lens_ ? lens_->keep_env : (v.frame & 1) != 0)) { // ours: every other frame\n')
+
+        # ---- 3. Every frame drop goes into gt4r.log with where its time went (was: only past a quarter second).
+        sub('engine/gt3r/src/base/hitch.h', "constexpr u64 kSlowNs = 250'000'000;", "constexpr u64 kSlowNs = 60'000'000; // ours")
+        print('optimasi frame drop terpasang')
+        PERF
+    - *s12
+    - *s13
+    - *s14
+    - *s15
+    - *s16
+    - *s17
+    - *s18
+    - *s19
+    - *s20
+    - *s21
+    - *s22
+    - name: "Suara race engineer di Android"
+      script: |
+        python3 - <<'DROIDVOICE'
+        # Suara race engineer dan spotter di Android: pakai suara text-to-speech bawaan HP.
+        from pathlib import Path
+
+        def sub(f, old, new):
+            p = Path(f)
+            t = p.read_text(encoding="utf-8")
+            assert t.count(old) == 1, (f, old[:90], t.count(old))
+            p.write_text(t.replace(old, new), encoding="utf-8")
+
+        Path("android/app/src/main/java/org/gt4revisited/gt4r/Spotter.java").write_text("""package org.gt4revisited.gt4r;
+
+        import android.app.Activity;
+        import android.speech.tts.TextToSpeech;
+        import java.util.Locale;
+
+        // Race engineer and spotter: spoken by the phone's own text-to-speech voice.
+        public final class Spotter {
+            private static TextToSpeech tts;
+            private static boolean ready;
+
+            public static void say(final Activity activity, final String words) {
+                activity.runOnUiThread(() -> {
+                    if (tts == null) {
+                        tts = new TextToSpeech(activity.getApplicationContext(), status -> {
+                            if (status == TextToSpeech.SUCCESS) {
+                                tts.setLanguage(Locale.US);
+                                tts.setSpeechRate(1.1f);
+                                ready = true;
+                            }
+                        });
+                    }
+                    if (!ready || words.isEmpty()) return;
+                    final boolean add = words.charAt(0) == '+'; // '+' waits its turn, anything else cuts in
+                    final String line = add ? words.substring(1) : words;
+                    if (!line.isEmpty()) tts.speak(line, add ? TextToSpeech.QUEUE_ADD : TextToSpeech.QUEUE_FLUSH, null, "engineer");
+                });
+            }
+        }
+        """, encoding="utf-8")
+
+        # Android 11 ke atas: app harus menyebut bahwa ia memakai mesin suara.
+        sub("android/app/src/main/AndroidManifest.xml", "    <application\n",
+            """    <queries>
+                <intent>
+                    <action android:name="android.intent.action.TTS_SERVICE" />
+                </intent>
+            </queries>
+
+            <application
+        """)
+
+        r = "src/gt4r/app/screen_race.cpp"
+        sub(r, '#ifdef SDL_PLATFORM_IOS\nextern "C" void gt4r_ios_say(const char* words);\n#endif\n',
+            """#ifdef SDL_PLATFORM_IOS
+        extern "C" void gt4r_ios_say(const char* words);
+        #endif
+        #ifdef SDL_PLATFORM_ANDROID
+        #include <jni.h>
+        // The race engineer's lines go to Spotter.java.
+        static void gt4r_android_say(const char* words) {
+            JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+            if (!env || env->PushLocalFrame(16) != 0) return; // (every reference below is let go with the frame)
+            if (jobject activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+                // The app's classes are found through its own loader.
+                jmethodID get_loader = env->GetMethodID(env->GetObjectClass(activity), "getClassLoader", "()Ljava/lang/ClassLoader;");
+                jobject loader = env->CallObjectMethod(activity, get_loader);
+                jmethodID load = env->GetMethodID(env->GetObjectClass(loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                jclass spotter = static_cast<jclass>(env->CallObjectMethod(loader, load, env->NewStringUTF("org.gt4revisited.gt4r.Spotter")));
+                if (!env->ExceptionCheck() && spotter) {
+                    if (jmethodID say = env->GetStaticMethodID(spotter, "say", "(Landroid/app/Activity;Ljava/lang/String;)V"))
+                        env->CallStaticVoidMethod(spotter, say, activity, env->NewStringUTF(words ? words : ""));
+                }
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
+            env->PopLocalFrame(nullptr);
+        }
+        #endif
+        """)
+        sub(r, "#ifdef SDL_PLATFORM_IOS\n    gt4r_ios_say(words);\n#else\n",
+               "#ifdef SDL_PLATFORM_IOS\n    gt4r_ios_say(words);\n#elif defined(SDL_PLATFORM_ANDROID)\n    gt4r_android_say(words);\n#else\n")
+        print("suara Android terpasang")
+        DROIDVOICE
+    - name: "Siapkan Android SDK"
+      script: |
+        SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+        SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+        [ -x "$SM" ] || SM="$(command -v sdkmanager)"
+        yes | "$SM" --install "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" > /dev/null || true
+        echo "sdk.dir=$SDK" > android/local.properties
+        # Kunci tanda tangan tetap (khusus APK ini), supaya build berikutnya bisa dipasang menimpa tanpa hapus app.
+        mkdir -p "$HOME/.android"
+        base64 -d > "$HOME/.android/debug.keystore" <<'KEY'
+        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
+        KEY
+    - name: "Build APK"
+      script: |
+        set -eo pipefail
+        sh android/fetch-sdl.sh
+        cd android
+        sh ./gradlew --no-daemon assembleDebug -Pabis=arm64-v8a 2>&1 | tee ../build.log
+        cp app/build/outputs/apk/debug/*.apk ../gt4r-mod.apk
+    artifacts:
+      - gt4r-mod.apk
       - build.log
