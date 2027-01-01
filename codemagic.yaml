@@ -1,0 +1,2142 @@
+workflows:
+  ios-mod:
+    name: ios-mod
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.4
+    scripts:
+    - name: Ambil kode dev asli (GT4 R-Spec, versi iOS file picker)
+      script: |
+        set -e
+        git fetch --depth=1 https://github.com/sxdot/GT4-R-Spec.git 05f8678f9a3754bea3a1947fca5888ac08e66067
+        git checkout --detach FETCH_HEAD
+        echo "Basis sumber: sxdot/GT4-R-Spec branch ios-disc-picker 05f8678f (31 Des 2026)"
+    - name: Siapkan alat dan submodule
+      script: |
+        git submodule update --init --recursive
+        command -v xz >/dev/null || brew install xz
+        command -v cmake >/dev/null || brew install cmake
+    - name: Pilihan waktu (Auto, pagi, siang, malam)
+      script: |
+        python3 - <<'TOD'
+        import re
+
+        def sub(f, old, new):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == 1, (f, old[:80], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        def after(f, mark, more): sub(f, mark, mark + more)
+        def before(f, mark, more): sub(f, mark, more + mark)
+
+        def resub(f, pattern, repl):
+            t = open(f, encoding='utf-8').read()
+            found = list(re.finditer(pattern, t, re.M | re.S))
+            assert len(found) == 1, (f, pattern[:80], len(found))
+            m = found[0]
+            open(f, 'w', encoding='utf-8').write(t[:m.start()] + repl(m) + t[m.end():])
+
+        vh, vc = 'src/gt4r/settings/video.h', 'src/gt4r/settings/video.cpp'
+        opt = 'src/gt4r/app/screen_settings.cpp'
+        q = 'src/gt4r/app/screen_quick_race.cpp'
+        r = 'src/gt4r/app/screen_race.cpp'
+        wh, wc = 'src/gt4r/app/race_world.h', 'src/gt4r/app/race_world.cpp'
+
+        # The setting: Auto / Morning / Day / Night (config.ini [video] time_of_day).
+        after(vh, '    WeatherEffects weather_effects = WeatherEffects::Automatic; // (taken as a race loads)\n',
+              '    int time_of_day = 0;     // ours: 0 auto, 1 morning, 2 day, 3 night\n')
+        after(vc, '    v.show_fps = flag(c, "show_fps", v.show_fps);\n',
+              '    if (const auto t = c.get(kSection, "time_of_day")) v.time_of_day = std::clamp(std::atoi(t->c_str()), 0, 3);\n')
+        after(vc, '    on_off("show_fps", show_fps, was.show_fps);\n',
+              '    if (time_of_day != was.time_of_day) c.set(kSection, "time_of_day", std::to_string(time_of_day));\n')
+        before(opt, '        rows_.choice("Frame rate counter"',
+               '        rows_.choice("Time of day", {"Auto", "Morning", "Day", "Night"}, size_t(std::clamp(v.time_of_day, 0, 3)), [set](size_t i) { set([&](auto& n) { n.time_of_day = int(i); }); });\n')
+
+        # Quick Race and the custom race: the game's own "Time of day" and "Time speed" rows become this one choice.
+        resub(q, r'        std::vector<std::string> times, speeds;\n.*?r\.choice\("Time speed"[^\n]*\n',
+              lambda m: '        r.choice("Time of day", {"Auto", "Morning", "Day", "Night"}, size_t(std::clamp(app_.video().time_of_day, 0, 3)),\n'
+                        '                 [this](size_t i) { settings::Video v = app_.video(); v.time_of_day = int(i); app_.set_video(v); });\n')
+
+        # ---- The race: the game's time of day (scenery, sky, car light and the real headlight beams), driven by the choice.
+        after(wh, '    float weather_flash() const;\n',
+              '    // Ours: the time of day, called each frame with the shown car\'s lap.\n'
+              '    void set_lap_night(int lap, int laps, double lap_seconds);\n')
+        sub(wh, 'private:\n    std::optional<std::array<gt3r::ee::F, 11>> hand_speeds_;',
+            'private:\n'
+            '    bool lap_lights_ = false; // ours: night, every car lamps on\n'
+            '    bool lap_tod_ = false;    // ours: the clock below is ours\n'
+            '    int tod_mode_ = 0;        // ours: 0 auto, 1 morning, 2 day, 3 night\n'
+            '    float tod_hour_ = -1;     // ours: the hour drawn (-1: the race\'s own)\n'
+            '    std::optional<std::array<gt3r::ee::F, 11>> hand_speeds_;')
+        sub(wh, 'race::TodLook day_look() const { return tod_.look(weather_seconds()); }',
+            'race::TodLook day_look() const { return tod_hour_ >= 0 ? race::TimeOfDay::at(tod_hour_) : tod_.look(weather_seconds()); }')
+
+        # At the start (a course made for the evening or the night keeps its own light: course_can).
+        sub(wc, '        if (tod_.active() && !race::TimeOfDay::course_can(setup.course, *course)) tod_.disable();\n',
+            '        if (!tod_.active()) { // ours\n'
+            '            tod_mode_ = std::clamp(app_.video().time_of_day, 0, 3);\n'
+            '            if (tod_mode_ != 2 && race::TimeOfDay::course_can(setup.course, *course)) {\n'
+            '                lap_tod_ = true;\n'
+            '                tod_hour_ = tod_mode_ == 3 ? 22.5f : 6.6f;\n'
+            '                tod_.configure(tod_hour_, 1.0f); // (moving: the cars get both bodies, lamps switched by the look)\n'
+            '            }\n'
+            '        }\n'
+            '        if (tod_.active() && !race::TimeOfDay::course_can(setup.course, *course)) tod_.disable();\n')
+        sub(wc, '    if (tod_.moving())\n        for (race::CarVisual* c : car_visuals_) c->light_lamps(race::TimeOfDay::lamps_on(look));\n',
+            '    if (tod_.moving() || lap_tod_)\n        for (race::CarVisual* c : car_visuals_) c->light_lamps(race::TimeOfDay::lamps_on(look));\n')
+
+        # Each frame: the fixed choice, or Auto (endurance: by the race clock, 20 minutes each; else by laps, 5 each).
+        after(wc, 'double RaceWorld::weather_seconds() const { return double(impl_->weather_steps) * (setup_.rate.fifty() ? 1.0 / 50 : 1.0 / 60); }\n',
+        '''
+        void RaceWorld::set_lap_night(int lap, int laps, double lap_seconds) {
+            if (lap_tod_) {
+                constexpr float kHour[3] = {6.6f, 12.0f, 22.5f}; // morning, day, night
+                constexpr double kFadeSeconds = 45.0, kPhaseSeconds = 1200.0;
+                if (tod_mode_ != 0) tod_hour_ = kHour[tod_mode_ - 1];
+                else {
+                    int index = 0;
+                    double since = kFadeSeconds;
+                    if (laps >= 2) { // laps 1-5 morning, 6-10 day, 11-15 night, round again
+                        const int done = std::max(lap, 1) - 1;
+                        index = done / 5;
+                        since = done % 5 == 0 ? lap_seconds : kFadeSeconds;
+                    }
+                    const float to = kHour[index % 3];
+                    const float from = index == 0 ? to : kHour[(index - 1) % 3];
+                    const float ahead = to >= from ? to : to + 24.0f; // (always forwards: day to night passes the sunset)
+                    const float k = float(std::clamp(since / kFadeSeconds, 0.0, 1.0));
+                    tod_hour_ = std::fmod(from + (ahead - from) * k, 24.0f);
+                    if (laps < 2) tod_hour_ = kHour[1]; // one lap: plain day
+                }
+            }
+            lap_lights_ = tod_.active() && race::TimeOfDay::lamps_on(day_look());
+        }
+        ''')
+
+        # Lamp glows for every car at night, also cars with lamps off by day.
+        sub(wc, 'if (int(i) == hidden || car_visuals_[i]->lamp_level() == 0) continue;',
+            'if (int(i) == hidden || (car_visuals_[i]->lamp_level() == 0 && !lap_lights_)) continue;')
+        sub(wc, 'car.lamps_on = car_visuals_[i]->lamp_level() > 0;',
+            'car.lamps_on = i == 0 && lamps_override_ >= 0 ? lamps_override_ != 0 : car_visuals_[i]->lamp_level() > 0 || lap_lights_;')
+        # (the LAMP button by day: the glows at full strength)
+        sub(wc, 'm.car_lamps_lit.set_strength(tod_.active() ? look.lamps : 1.0f);',
+            'm.car_lamps_lit.set_strength(tod_.active() && lamps_override_ != 1 ? look.lamps : 1.0f);')
+
+        sub(r, '        h.lap = flow.lap_shown(target), h.laps = setup_.laps;\n',
+            '        h.lap = flow.lap_shown(target), h.laps = setup_.laps;\n'
+            '        world_->set_lap_night(h.lap, h.laps, double(flow.lap_ms(target)) / 1000.0);\n')
+        print('pilihan waktu dengan sorot lampu asli terpasang')
+        TOD
+    - name: Tombol LAMP
+      script: |
+        python3 <<'LAMPU'
+        import re
+        def sub(f, old, new, count=1):
+            t = open(f).read()
+            assert t.count(old) == count, (f, old, t.count(old))
+            open(f, 'w').write(t.replace(old, new))
+        def after(f, mark, more): sub(f, mark, mark + more)
+        def subre(f, pat, repl, what, required=True):
+            t = open(f).read()
+            t2, n = re.subn(pat, repl, t, count=1, flags=re.M)
+            if required:
+                assert n == 1, (f, what, n)
+            open(f, 'w').write(t2)
+            return n
+
+        th = 'engine/gt3r/src/input/touch_controls.h'
+        tc = 'engine/gt3r/src/input/touch_controls.cpp'
+        ov = 'engine/gt3r/src/app/screen_touch_overlay.cpp'
+        ed = 'src/gt4r/app/screen_touch_editor.cpp'
+        wh = 'src/gt4r/app/race_world.h'
+        wc = 'src/gt4r/app/race_world.cpp'
+        r = 'src/gt4r/app/screen_race.cpp'
+
+        # A LAMP switch beside ghost/racing line: same placement system, so
+        # Settings > Controls > Touch screen > Layout can move, size and
+        # hide it (key drive.lights, saved in config.ini like the rest).
+        subre(th, r'^([ \t]*)Ghost, Line[ \t]*$',
+              lambda m: m.group(1) + 'Ghost, Line, Lights', 'Ghost Line enum')
+        subre(th, r'^([ \t]*)bool ghost = false, line = false;[ \t]*\n[ \t]*bool ghost_off = false, line_off = false;[ \t]*$',
+              lambda m: m.group(1) + 'bool ghost = false, line = false, lights = false;\n' + m.group(1) +
+                        'bool ghost_off = false, line_off = false, lights_off = false;', 'switch bools')
+        subre(tc, r'"drive\.extra",\s*"drive\.ghost",\s*"drive\.line",\s*"drive\.look"\};',
+              '"drive.extra", "drive.ghost", "drive.line", "drive.lights", "drive.look"};', 'drive keys')
+        subre(tc, r'^([ \t]*)const float lowest = mB - 96 \* s - br \* kHitScale - below;.*$',
+              lambda m: m.group(1) + 'const int nsw = int(switches_.line) + int(switches_.ghost) + int(switches_.lights);\n'
+                        + m.group(1) + 'const float lowest = mB - 96 * s - br * kHitScale - below * float(nsw > 0 ? nsw - 1 : 0);',
+              'lowest switch row')
+        subre(tc, r'^([ \t]*)if \(switches_\.ghost\) add_switch\(TouchAction::Ghost, "drive\.ghost", switches_\.ghost_off\);[ \t]*$',
+              lambda m: m.group(0) + '\n' + m.group(1) +
+                        'if (switches_.lights) add_switch(TouchAction::Lights, "drive.lights", switches_.lights_off);',
+              'add_switch ghost')
+        subre(tc, r'if \(\(w\.action == TouchAction::Ghost \|\| w\.action == TouchAction::Line\) && b\.y \+ b\.h / 2 < H / 2\) continue;',
+              'if ((w.action == TouchAction::Ghost || w.action == TouchAction::Line || w.action == TouchAction::Lights) && b.y + b.h / 2 < H / 2) continue;',
+              'switch hit test')
+        subre(ov, r'if \(w\.action == TouchAction::Ghost \|\| w\.action == TouchAction::Line\) \{ // ours: gray while it is hidden',
+              'if (w.action == TouchAction::Ghost || w.action == TouchAction::Line || w.action == TouchAction::Lights) { // ours: gray while it is hidden',
+              'overlay gray')
+        subre(ov, r'^([ \t]*)if \(w\.action == TouchAction::Ghost\) s\.ghost\(col\);[ \t]*\n[ \t]*else s\.line\(col\);[ \t]*$',
+              lambda m: m.group(1) + 'if (w.action == TouchAction::Ghost) s.ghost(col);\n' + m.group(1) +
+                        'else if (w.action == TouchAction::Line) s.line(col);\n' + m.group(1) +
+                        'else label(ui, w.x, w.y, "LAMP", c);', 'overlay draw')
+        subre(ed, r'^([ \t]*)\{"drive\.ghost", "Ghost"\},\s*\{"drive\.line", "Racing line"\},\s*\{"drive\.look", "Look back"\},[ \t]*$',
+              lambda m: m.group(0) + '\n' + m.group(1) + '{"drive.lights", "Headlights"},', 'editor list')
+        subre(ed, r'ctl_\.set_switches\(\{\.ghost = true, \.line = true\}\);',
+              'ctl_.set_switches({.ghost = true, .line = true, .lights = true});', 'editor switches')
+
+        # The player's lamps by hand: an override over the course/clock
+        # automatic state, toggled by the button. AI and the pace car keep
+        # following pagi-siang-malam as before.
+        subre(wh, r'^([ \t]*)void set_lap_night\(int lap, int laps, double lap_seconds\);[ \t]*$',
+              lambda m: m.group(0) + '\n' + m.group(1) + 'bool player_lamps_on() const { // ours: the LAMP button state\n'
+                        + m.group(1) + '    return lamps_override_ >= 0 ? lamps_override_ != 0 : lap_lights_ || (!car_visuals_.empty() && car_visuals_[0]->lamp_level() > 0);\n'
+                        + m.group(1) + '}\n'
+                        + m.group(1) + 'void toggle_player_lamps() { lamps_override_ = player_lamps_on() ? 0 : 1; }',
+              'set_lap_time declaration')
+        subre(wh, r'^([ \t]*)bool lap_lights_ = false;[^\n]*$',
+              lambda m: m.group(0) + '\n' + m.group(1) +
+                        'int lamps_override_ = -1; // ours: -1 automatic, 0 off, 1 on (player car)', 'lap_lights member')
+        # Both lit and unlit bodies always built, so the button works in
+        # a plain daytime race too, not only under the lap clock.
+        t = open(wc).read()
+        t2 = re.sub(r'o\.night_body = [^;]*;', 'o.night_body = true; // ours: LAMP button', t)
+        open(wc, 'w').write(t2)
+        subre(wc, r'^([ \t]*)if \(tod_\.moving\(\) \|\| lap_tod_\)[ \t]*\n[ \t]*for \(race::CarVisual\* c : car_visuals_\) c->light_lamps\(race::TimeOfDay::lamps_on\(look\)\);[ \t]*$',
+              lambda m: m.group(1) + 'if (tod_.moving() || lap_tod_ || lamps_override_ >= 0) {\n'
+                        + m.group(1) + '    const bool auto_lamps = race::TimeOfDay::lamps_on(look);\n'
+                        + m.group(1) + '    for (size_t i = 0; i < car_visuals_.size(); ++i)\n'
+                        + m.group(1) + '        if (i == 0 && lamps_override_ >= 0) car_visuals_[i]->light_lamps(lamps_override_ != 0);\n'
+                        + m.group(1) + '        else if (tod_.moving() || lap_tod_) car_visuals_[i]->light_lamps(auto_lamps);\n'
+                        + m.group(1) + '}', 'light_lamps loop', required=False)
+        # Beams follow the lamps actually lit, the player's included by day.
+        subre(wc, r'^([ \t]*)if \(tod_\.active\(\) && look\.lamps > 0\) o\.beams = head_beams\(cars, pose\.eye, look\.lamps\);[ \t]*$',
+              lambda m: m.group(1) + 'if ((tod_.active() && look.lamps > 0) || lamps_override_ == 1)\n'
+                        + m.group(1) + '    o.beams = head_beams(cars, pose.eye, lamps_override_ == 1 ? 1.0f : look.lamps);',
+              'beams line', required=False)
+        subre(wc, r'^([ \t]*)for \(size_t i = 0; i < std::min\(cars\.size\(\), car_visuals_\.size\(\)\) && !cars_hidden_; \+\+i\) \{[ \t]*\n([ \t]*)const auto& head = car_visuals_\[i\]->lamps\(\)\.head;',
+              lambda m: m.group(1) + 'for (size_t i = 0; i < std::min(cars.size(), car_visuals_.size()) && !cars_hidden_; ++i) {\n'
+                        + m.group(2) + 'if (car_visuals_[i]->lamp_level() == 0) continue; // ours: no beam from unlit lamps\n'
+                        + m.group(2) + 'const auto& head = car_visuals_[i]->lamps().head;', 'head loop', required=False)
+
+        # Shown while driving, gray while the lamps are off; one toggle
+        # per press, not per frame held.
+        t = open(r).read()
+        m = re.search(r'return \{\.ghost = race_->ghost_to_switch\(\), \.line = race_->line_to_switch\(\), \.ghost_off = race_->ghost_off\(\), \.line_off = race_->line_off\(\)\};', t)
+        assert m, 'touch_switches return not found'
+        t = t[:m.start()] + ('return {.ghost = race_->ghost_to_switch(), .line = race_->line_to_switch(), .lights = true, '
+                             '.ghost_off = race_->ghost_off(), .line_off = race_->line_off(), .lights_off = !race_->world().player_lamps_on()};') + t[m.end():]
+        open(r, 'w').write(t)
+        subre(r, r'^([ \t]*)if \(mine && app\.touch_action\(gt3r::TouchAction::Line\)\) player_input_\.special \|= input::RaceInput::kBestLine;[ \t]*$',
+              lambda m: m.group(0) + '\n' + m.group(1) + 'const bool lamp_btn = mine && app.touch_action(gt3r::TouchAction::Lights);\n'
+                        + m.group(1) + 'if (lamp_btn && !lamp_btn_ && !paused_ && !quick_) race_->world().toggle_player_lamps();\n'
+                        + m.group(1) + 'lamp_btn_ = lamp_btn;', 'touch Line action')
+        subre(r, r'^([ \t]*)u32 last_special_ = 0;[ \t]*$',
+              lambda m: m.group(0) + '\n' + m.group(1) + 'bool lamp_btn_ = false; // ours: LAMP button edge',
+              'last_special member')
+        LAMPU
+    - name: Lampu mati pas siang, nyala lewat tombol LAMP
+      script: |
+        python3 - <<'LAMPFIX'
+        f = 'src/gt4r/app/race_world.cpp'
+        t = open(f, encoding='utf-8').read()
+
+        def sub(old, new, count=1):
+            global t
+            assert t.count(old) == count, (old, t.count(old))
+            t = t.replace(old, new)
+
+        # LAMP on in a race without the clock (Day, or a course made for the night): the road takes the beams too.
+        sub('if (tod_.active()) tint_scenery(m.items,', 'if (tod_.active() || lamps_override_ == 1) tint_scenery(m.items,', 4)
+        sub('if (tod_.active()) tint_car(m.items,', 'if (tod_.active() || lamps_override_ == 1) tint_car(m.items,', 2)
+        open(f, 'w', encoding='utf-8').write(t)
+        print('tombol LAMP jalan siang dan malam')
+        LAMPFIX
+    - name: Race engineer dan spotter (suara)
+      script: |
+        python3 - <<'VOICE'
+        TOP = '#include <SDL3/SDL.h>\n#include <algorithm>\n#include <cmath>\n#include <cstdio>\n#include <string>\n#ifdef SDL_PLATFORM_IOS\nextern "C" void gt4r_ios_say(const char* words);\n#endif\n\nnamespace {\nvoid spotter_say(const char* words) {\n#ifdef SDL_PLATFORM_IOS\n    gt4r_ios_say(words);\n#else\n    (void)words;\n#endif\n}\n\n// ---- Ours: the race engineer and the spotter.\nbool engineer_finished = false;\nbool engineer_on = true, spotter_on = true; // Settings > Display\n// The sides with a car alongside (1 left, 2 right); a change is spoken once it has held for 150 ms.\nvoid spotter_update(int now) {\n    static int said = 0, seen = 0;\n    static Uint64 since = 0;\n    static bool warm = false;\n    if (!warm) warm = true, spotter_say("");\n    const Uint64 ms = SDL_GetTicks();\n    if (now != seen) seen = now, since = ms;\n    if (seen == said || ms - since < 150) return;\n    said = seen;\n    if (spotter_on && !engineer_finished) spotter_say(said == 3 ? "Three wide" : said == 1 ? "Car left" : said == 2 ? "Car right" : "+Clear");\n}\n\nstd::string engineer_number(double v, int places) {\n    char b[32];\n    std::snprintf(b, sizeof b, "%.*f", places, v);\n    return b;\n}\n\nstd::string engineer_time(long long ms) {\n    if (ms < 60000) return engineer_number(double(ms) / 1000.0, 3) + " seconds";\n    return std::to_string(ms / 60000) + (ms < 120000 ? " minute " : " minutes ") + engineer_number(double(ms % 60000) / 1000.0, 3) + " seconds";\n}\n\nstd::string engineer_delta(long long t, long long best) {\n    if (best <= 0 || t == best) return "";\n    return t < best ? " " + engineer_time(best - t) + " faster." : " " + engineer_time(t - best) + " slower.";\n}\n\n// Sectors are thirds of the lap by distance. `front`, `back`: the cars one place ahead and behind.\nstruct EngineerNow {\n    int lap = 0, place = 0, field = 1;\n    float progress = -1, speed = 0, length = 0; // progress: 0..1 of the lap (-1: a course without laps)\n    long long lap_ms = -1, last_ms = -1, best_ms = -1;\n    double run_time = 0;\n    bool finished = false, has_front = false, has_back = false;\n    std::string front_name;\n    float front_gap = 0, back_gap = 0;\n};\n\n// What the screen shows: the same numbers the voice says.\nstruct EngineerBoard {\n    long long ms[3] = {-1, -1, -1};\n    int mark[3] = {0, 0, 0};\n};\n\nstruct EngineerState {\n    int next = 1, lap = 0, said_place = 0, seen_place = 0;\n    long long mark1 = -1, mark2 = -1, last = -1, lap_best = -1, best[3] = {-1, -1, -1};\n    double previous = 1e30;\n    Uint64 changed = 0;\n    bool armed = false;\n    EngineerBoard board;\n};\n\nvoid engineer_sector(EngineerState& e, int i, long long t) {\n    e.board.ms[i] = t;\n    e.board.mark[i] = e.best[i] < 0 ? 0 : t < e.best[i] ? 1 : 2;\n    if (e.best[i] < 0 || t < e.best[i]) e.best[i] = t;\n}\n\nEngineerBoard engineer_update(const EngineerNow& n) {\n    static EngineerState e;\n    if (n.run_time < e.previous || n.lap < e.lap) { // a new race or a restart\n        e = EngineerState{};\n        e.last = n.last_ms, e.said_place = e.seen_place = n.place;\n        engineer_finished = false;\n    }\n    e.previous = n.run_time, e.lap = n.lap;\n    const bool racing = n.field > 1;\n    const std::string ahead = n.has_front ? " Car ahead, " + n.front_name + ", gap " + engineer_number(std::fabs(n.front_gap), 1) + " seconds." : "";\n    const std::string behind = n.has_back ? " Car behind, gap " + engineer_number(std::fabs(n.back_gap), 1) + " seconds." : "";\n    if (!n.finished) e.armed = true;\n\n    // The lap: its third sector, its time against the best, then the place and the car ahead.\n    if (n.last_ms > 0 && n.last_ms != e.last) {\n        std::string words = "+";\n        if (e.mark2 > 0 && n.last_ms > e.mark2) {\n            engineer_sector(e, 2, n.last_ms - e.mark2);\n            words += "Sector three, " + engineer_time(e.board.ms[2]) + ". ";\n        }\n        words += "Lap time, " + engineer_time(n.last_ms) + "." + engineer_delta(n.last_ms, e.lap_best);\n        if (racing && !n.finished) words += " Position " + std::to_string(n.place) + "." + ahead;\n        if (engineer_on) spotter_say(words.c_str());\n        if (e.lap_best < 0 || n.last_ms < e.lap_best) e.lap_best = n.last_ms;\n        e.last = n.last_ms, e.next = 1, e.mark1 = e.mark2 = -1, e.said_place = e.seen_place = n.place;\n        return e.board;\n    }\n\n    if (n.finished) {\n        if (e.armed && !engineer_finished && racing) {\n            const std::string place = std::to_string(n.place);\n            const std::string words = n.place <= 10\n                ? "+Yes, you finished in position " + place + ". That is a good result, great job!"\n                : "+You finished in position " + place + ". Maybe we were unlucky today. We need to improve our performance.";\n            if (engineer_on) spotter_say(words.c_str());\n            engineer_finished = true;\n        }\n        return e.board;\n    }\n\n    // Sectors one and two, the time set back to the moment the line was passed.\n    if (n.progress >= 0 && n.lap_ms > 3000 && e.next <= 2) {\n        const float line = float(e.next) / 3.0f;\n        if (n.progress >= line && n.progress < line + 0.1f) {\n            long long t = n.lap_ms;\n            if (n.speed > 5) t -= (long long)((n.progress - line) * n.length / n.speed * 1000.0f);\n            std::string words = "+";\n            if (e.next == 1) {\n                if (n.best_ms > 0 && (e.lap_best < 0 || n.best_ms < e.lap_best)) e.lap_best = n.best_ms;\n                e.board = EngineerBoard{};\n                e.mark1 = t;\n                const long long before = e.best[0];\n                engineer_sector(e, 0, t);\n                words += "Sector one, " + engineer_time(t) + "." + (racing ? ahead : engineer_delta(t, before));\n            } else {\n                e.mark2 = t;\n                if (e.mark1 > 0) {\n                    const long long before = e.best[1];\n                    engineer_sector(e, 1, t - e.mark1);\n                    words += "Sector two, " + engineer_time(e.board.ms[1]) + "." + (racing ? behind : engineer_delta(e.board.ms[1], before));\n                }\n            }\n            if (words.size() > 1) if (engineer_on) spotter_say(words.c_str());\n            ++e.next;\n        }\n    }\n\n    // A change of place, once it has held for 1.5 seconds: the new car ahead.\n    const Uint64 ms = SDL_GetTicks();\n    if (n.place != e.seen_place) e.seen_place = n.place, e.changed = ms;\n    if (racing && e.seen_place != e.said_place && ms - e.changed > 1500) {\n        e.said_place = e.seen_place;\n        std::string words = "+Position " + std::to_string(n.place) + ".";\n        words += n.place == 1 ? std::string(" You are leading.") : ahead;\n        if (engineer_on) spotter_say(words.c_str());\n    }\n    return e.board;\n}\n} // namespace\n\n'
+        DATA = '        // ---- Ours (the voices): the cars around the shown one, by distance run, and the ones close by.\n        if (app_) engineer_on = app_->video().race_engineer, spotter_on = app_->video().spotter;\n        h.relative.clear(), h.radar.clear();\n        if (target < run_dist_.size() && !run_dist_[target].empty()) {\n            const std::vector<float>& mine = run_dist_[target];\n            std::vector<std::pair<float, size_t>> order;\n            for (size_t i = 0; i < run_dist_.size() && i < cars.size(); ++i)\n                if (!run_dist_[i].empty()) order.push_back({run_dist_[i].back(), i});\n            std::sort(order.rbegin(), order.rend());\n            for (const auto& [run, i] : order) {\n                const bool ahead = run > mine.back();\n                const std::vector<float>& lead = ahead ? run_dist_[i] : mine;\n                const float d = ahead ? mine.back() : run;\n                size_t n = lead.size();\n                while (n > 1 && lead[n - 1] > d) --n;\n                const float gap = float(lead.size() - n) * step_length();\n                h.relative.push_back({flow.place(i), i == target, i == target ? 0.0f : ahead ? gap : -gap, world_->car_short_name(i)});\n            }\n        }\n        if (target < cars.size()) {\n            const race::CarState& mine = cars[target];\n            for (size_t i = 0; i < cars.size(); ++i) {\n                if (i == target) continue;\n                const float dx = cars[i].position.x - mine.position.x, dy = cars[i].position.y - mine.position.y, dz = cars[i].position.z - mine.position.z;\n                if (dx * dx + dy * dy + dz * dz > 12.0f * 12.0f) continue;\n                h.radar.push_back({dx * mine.right.x + dy * mine.right.y + dz * mine.right.z, dx * mine.forward.x + dy * mine.forward.y + dz * mine.forward.z});\n            }\n            if (!replaying_ && !menu_scene_) {\n                bool on_left = false, on_right = false;\n                if (std::fabs(mine.speed) > 8.0f) // not on the grid or in the pits\' crawl\n                    for (const HudState::Blip& c : h.radar)\n                        if (std::fabs(c.x) > 1.0f && std::fabs(c.x) < 6.0f && std::fabs(c.z) < 5.0f) (c.x < 0 ? on_left : on_right) = true;\n                spotter_update((on_left ? 1 : 0) | (on_right ? 2 : 0));\n            }\n        }\n        if (!replaying_ && !watched_ && !menu_scene_ && target == 0 && target < cars.size()) {\n            EngineerNow n;\n            n.lap = h.lap, n.place = h.place, n.field = int(cars.size());\n            n.lap_ms = h.lap_ms, n.last_ms = h.last_ms, n.best_ms = h.best_ms;\n            n.run_time = world_->run_time();\n            n.finished = flow.car(target).finished;\n            n.speed = cars[target].speed, n.length = world_->lap_length();\n            if (n.length > 100 && !h.no_lap) n.progress = std::clamp(cars[target].course_v / n.length, 0.0f, 1.0f);\n            for (const HudState::Rel& c : h.relative) {\n                if (c.me) continue;\n                if (c.place == h.place - 1) n.has_front = true, n.front_name = c.name, n.front_gap = c.gap;\n                if (c.place == h.place + 1) n.has_back = true, n.back_gap = c.gap;\n            }\n            const EngineerBoard board = engineer_update(n);\n            (void)board; // (voice only: no board on the screen)\n        }\n        h.finished = flow.player_finished();\n        {\n            // A yellow per sector (thirds of the lap; the last one: a course without a lap length), and the sectors entered.\n            static double until[4] = {-1, -1, -1, -1}, said[4] = {-100, -100, -100, -100}, previous = 1e30;\n            static bool said_final = false;\n            static int last_sector = -1;\n            const double now = world_->run_time();\n            if (now < previous) { // a new race or a restart\n                for (int k = 0; k < 4; ++k) until[k] = -1, said[k] = -100;\n                said_final = false, last_sector = -1;\n            }\n            previous = now;\n            const float length = world_->lap_length();\n            const bool voice = engineer_on && !replaying_ && !watched_ && !menu_scene_ && target == 0 && !engineer_finished;\n            for (size_t i = 0; i < cars.size(); ++i) {\n                if (flow.car(i).finished) continue;\n                int off = 0, lane = 0;\n                for (const race::WheelState& w : cars[i].wheels) {\n                    if (!w.on_ground) continue;\n                    if (world_->soft_material(w.material)) ++off;\n                    if (w.surface & 1) ++lane;\n                }\n                if (off < 3 || lane != 0) continue;\n                int s = 3;\n                if (length > 100 && !h.no_lap) s = std::clamp(int(cars[i].course_v / length * 3.0f), 0, 2);\n                if (voice && now >= until[s] && now - said[s] > 10) { // as the sector turns yellow, not again within 10 s\n                    static const char* const kWords[4] = {"+Yellow flag, sector one.", "+Yellow flag, sector two.",\n                                                          "+Yellow flag, sector three.", "+Yellow flag."};\n                    spotter_say(kWords[s]);\n                    said[s] = now;\n                }\n                until[s] = now + 3;\n            }\n            if (length > 100 && !h.no_lap && target < cars.size()) {\n                const int sector = std::clamp(int(cars[target].course_v / length * 3.0f), 0, 2);\n                if (last_sector < 0) last_sector = sector;\n                else if (sector == (last_sector + 1) % 3) { // the next one, forward\n                    static const char* const kEnter[3] = {"+Entering sector one.", "+Entering sector two.", "+Entering sector three."};\n                    if (voice && !h.finished) spotter_say(kEnter[sector]);\n                    last_sector = sector;\n                } else if (sector != (last_sector + 2) % 3) last_sector = sector;\n            }\n            if (voice && !said_final && !h.no_lap && h.laps > 1 && h.lap >= h.laps && !h.finished) {\n                spotter_say("+Final lap. This is the last one, keep it clean.");\n                said_final = true;\n            }\n        }\n'
+        BSPEC = '        {\n            static int pace = 0; // 0: not in B-spec yet\n            static bool overtake = false, pit = false;\n            if (!h.bspec) pace = 0, pit = false;\n            else {\n                static const char* const kPace[5] = {"Pace one. Take it easy.", "Pace two.", "Pace three.", "Pace four. Push a bit more.",\n                                                     "Pace five. Full attack."};\n                const int now = std::clamp(h.pace, 1, 5);\n                if (engineer_on && pace != 0 && now != pace) spotter_say(kPace[now - 1]);\n                else if (engineer_on && pace != 0 && h.overtake != overtake) spotter_say(h.overtake ? "Overtake mode on. Go get him." : "Overtake mode off.");\n                if (target == 0) {\n                    if (engineer_on && pace != 0 && h.pit_command && !pit) spotter_say("Box, box. Pit this lap.");\n                    pit = h.pit_command;\n                }\n                pace = now, overtake = h.overtake;\n            }\n        }\n'
+        from pathlib import Path
+
+        def sub(f, old, new):
+            p = Path(f)
+            t = p.read_text(encoding="utf-8")
+            assert t.count(old) == 1, (f, old[:90], t.count(old))
+            p.write_text(t.replace(old, new), encoding="utf-8")
+
+        def after(f, mark, more): sub(f, mark, mark + more)
+        def before(f, mark, more): sub(f, mark, more + mark)
+
+        h, r = "src/gt4r/app/race_hud.h", "src/gt4r/app/screen_race.cpp"
+        vh, vc = "src/gt4r/settings/video.h", "src/gt4r/settings/video.cpp"
+        opt = "src/gt4r/app/screen_settings.cpp"
+
+        # What the voices need to know (nothing new is drawn).
+        before(h, "    std::vector<Dot> cars;",
+               "    struct Rel { int place = 0; bool me = false; float gap = 0; std::string name; }; // ours (the voices): + ahead, - behind\n"
+               "    std::vector<Rel> relative;\n"
+               "    struct Blip { float x = 0, z = 0; }; // ours: a car close by, metres right and ahead\n"
+               "    std::vector<Blip> radar;\n"
+               "    bool finished = false; // ours\n")
+
+        before(r, "        h.time = double(flow.time_ms()) / 1000;\n", DATA)
+        after(r, "        h.help = bspec_help_;\n", BSPEC)
+        p = Path(r)
+        p.write_text(TOP + p.read_text(encoding="utf-8"), encoding="utf-8")
+
+        # Settings > Display: Race engineer and Spotter.
+        after(vh, "    WeatherEffects weather_effects = WeatherEffects::Automatic; // (taken as a race loads)\n",
+              "    bool race_engineer = true; // ours: sector, lap and flag voice\n"
+              "    bool spotter = true;       // ours: car left/right voice\n")
+        after(vc, '    v.show_fps = flag(c, "show_fps", v.show_fps);\n',
+              '    v.race_engineer = flag(c, "race_engineer", v.race_engineer);\n'
+              '    v.spotter = flag(c, "spotter", v.spotter);\n')
+        after(vc, '    on_off("show_fps", show_fps, was.show_fps);\n',
+              '    on_off("race_engineer", race_engineer, was.race_engineer);\n'
+              '    on_off("spotter", spotter, was.spotter);\n')
+        before(opt, '        rows_.choice("Frame rate counter"',
+               '        rows_.choice("Race engineer", {"Off", "On"}, v.race_engineer, [set](size_t i) { set([&](auto& n) { n.race_engineer = i == 1; }); });\n'
+               '        rows_.choice("Spotter", {"Off", "On"}, v.spotter, [set](size_t i) { set([&](auto& n) { n.spotter = i == 1; }); });\n')
+
+        Path("src/gt4r/app/spotter_ios.mm").write_text("""// Race engineer and spotter voice on iPhone (Android uses Spotter.java).
+        #import <AVFoundation/AVFoundation.h>
+
+        extern "C" void gt4r_ios_say(const char* words) {
+            @autoreleasepool {
+                static AVSpeechSynthesizer* synth = nil;
+                static AVSpeechSynthesisVoice* voice = nil;
+                if (!synth) {
+                    synth = [[AVSpeechSynthesizer alloc] init];
+                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+                }
+                if (!words) return;
+                const bool add = words[0] == '+'; // '+' waits its turn, anything else cuts in
+                NSString* text = [NSString stringWithUTF8String:words + (add ? 1 : 0)];
+                if (text.length == 0) return;
+                if (!add && synth.speaking) [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
+                line.voice = voice;
+                line.rate = 0.55f;
+                line.volume = 1.0f;
+                [synth speakUtterance:line];
+            }
+        }
+        """, encoding="utf-8")
+
+        link = "target_link_libraries(gt4r PRIVATE gt4r_engine gt3r_ui_fonts gt4r_app_icon)\n"
+        sub("CMakeLists.txt", link, link +
+            "if(IOS)\n"
+            "  set(_spotter ${CMAKE_SOURCE_DIR}/src/gt4r/app/spotter_ios.mm)\n"
+            "  target_sources(gt4r PRIVATE ${_spotter})\n"
+            "  set_source_files_properties(${_spotter} PROPERTIES COMPILE_FLAGS -fobjc-arc)\n"
+            '  target_link_libraries(gt4r PRIVATE "-framework AVFoundation")\n'
+            "endif()\n")
+        print("race engineer terpasang")
+        VOICE
+    - name: Tombol ATUR kamera
+      script: |
+        python3 - <<'CAM'
+        from pathlib import Path
+
+        def sub(path, old, new):
+            p = Path(path)
+            s = p.read_text(encoding="utf-8")
+            assert s.count(old) == 1, f"{path}: bagian yang dicari tidak pas ({s.count(old)}): {old[:60]}"
+            p.write_text(s.replace(old, new), encoding="utf-8")
+
+        # Touch controls: an EDIT button; while aiming, the camera's buttons alone in place of the driving controls.
+        th = "engine/gt3r/src/input/touch_controls.h"
+        tcpp = "engine/gt3r/src/input/touch_controls.cpp"
+        sub(th, "    Ghost, Line, Lights\n};", "    Ghost, Line, Lights, Aim, AimFollow\n};")
+        # (a wider lens than the editor's 100 degrees, for 0.1x)
+        sub("engine/gt3r/src/race/custom_cameras.h", "kMinFov = 15, kMaxFov = 100;", "kMinFov = 15, kMaxFov = 156;")
+        sub(th, "    const std::vector<Widget>& widgets() const { return widgets_; }\n",
+            """    const std::vector<Widget>& widgets() const { return widgets_; }
+            // Ours: the camera-aiming buttons in place of the driving controls.
+            bool aiming_ = false;
+            bool aim_follow_ = true; // (the button\'s label: the camera turns with the car)
+            void set_aim_follow(bool on) {
+                if (on == aim_follow_) return;
+                aim_follow_ = on;
+                if (aiming_ && layout_ == TouchLayout::Driving) rebuild_keeping_fingers();
+            }
+            void set_aiming(bool on) {
+                if (on == aiming_) return;
+                aiming_ = on;
+                if (layout_ == TouchLayout::Driving) rebuild_keeping_fingers();
+            }
+        """)
+        sub(tcpp, '"drive.extra", "drive.ghost", "drive.line", "drive.lights", "drive.look"};',
+            '"drive.extra",   "drive.ghost", "drive.line",   "drive.look",\n                                      "drive.aim"};')
+        sub(tcpp, "    if (layout_ == TouchLayout::Driving) {\n        if (cfg_.steering == TouchConfig::Steering::Buttons) {\n",
+            """    if (layout_ == TouchLayout::Driving && aiming_) {
+                // Ours: aiming the camera. Nothing but its buttons: moving it on the left, turning it on the right.
+                const float k = std::min(s, (mR - mL) / 580), bw = 72 * k, bh = 40 * k, g = 6; // (smaller where the two sides would meet)
+                const auto key_button = [&](float x, float y, const char* text, const char* key, TouchAction act) {
+                    Widget w = rect_button(x, y, bw, bh, PadButton::Start, text);
+                    w.kind = Widget::Kind::Action;
+                    w.action = act;
+                    add(w, key);
+                };
+                const auto cross = [&](float cx, float cy, const char* const (&text)[4], const char* const (&key)[4]) {
+                    key_button(cx - bw / 2, cy - bh * 1.5f - g, text[0], key[0], TouchAction::None);
+                    key_button(cx - bw / 2, cy + bh / 2 + g, text[1], key[1], TouchAction::None);
+                    key_button(cx - bw * 1.5f - g, cy - bh / 2, text[2], key[2], TouchAction::None);
+                    key_button(cx + bw / 2 + g, cy - bh / 2, text[3], key[3], TouchAction::None);
+                };
+                const float cy = mB - bh * 1.5f - g, left = mL + bw * 1.5f + g, right = mR - bw * 1.5f - g;
+                cross(left, cy, {"FORWARD", "BACK", "LEFT", "RIGHT"}, {"aim.fwd", "aim.back", "aim.left", "aim.right"});
+                cross(right, cy, {"LOOK UP", "LOOK DN", "LOOK L", "LOOK R"}, {"aim.lup", "aim.ldown", "aim.lleft", "aim.lright"});
+                key_button(left + bw * 1.5f + g + 12, cy - bh - g / 2, "HIGHER", "aim.up", TouchAction::None);
+                key_button(left + bw * 1.5f + g + 12, cy + g / 2, "LOWER", "aim.down", TouchAction::None);
+                const float top = cx_mid - bw * 2.75f - g * 2;
+                key_button(top, mT, "ZOOM -", "aim.zout", TouchAction::None);
+                key_button(top + (bw + g), mT, "OK", "drive.aim", TouchAction::Aim);
+                key_button(top + (bw + g) * 2, mT, "RESET", "aim.reset", TouchAction::None);
+                key_button(top + (bw + g) * 3, mT, "ZOOM +", "aim.zin", TouchAction::None);
+                key_button(top + (bw + g) * 4, mT, aim_follow_ ? "FOLLOW ON" : "FOLLOW OFF", "aim.follow", TouchAction::AimFollow);
+                widgets_.back().w = bw * 1.5f; // (the longer words)
+                return; // (as laid out here: not moved, hidden or mirrored)
+            }
+            if (layout_ == TouchLayout::Driving) {
+                if (cfg_.steering == TouchConfig::Steering::Buttons) {
+        """)
+        sub(tcpp, '            add(button(look_x, mT + sr, sr, PadButton::L1, "REAR"), "drive.look");\n        }\n',
+            """            add(button(look_x, mT + sr, sr, PadButton::L1, "REAR"), "drive.look");
+                }
+                // Ours: aim the camera (EDIT), at the first of these places clear of the other buttons.
+                {
+                    const float hr = sr * kHitScale;
+                    const std::pair<float, float> spots[] = {{cx_mid + 3 * step, mT + sr}, {cx_mid - 3 * step, mT + sr},
+                                                             {cx_mid + 4 * step, mT + sr}, {cx_mid - 4 * step, mT + sr},
+                                                             {cx_mid + step, mT + sr + step}};
+                    auto [ax, ay] = spots[4];
+                    for (const auto& [x, y] : spots) {
+                        bool clear = x - hr >= mL && x + hr <= mR;
+                        for (const Widget& o : widgets_)
+                            if (!o.hidden && o.shape == Widget::Shape::Circle && o.kind != Widget::Kind::Steering &&
+                                std::hypot(o.x - x, o.y - y) <= hr + o.w * kHitScale + kGap / 4)
+                                clear = false;
+                        if (clear) { ax = x, ay = y; break; }
+                    }
+                    Widget w = button(ax, ay, sr, PadButton::Start, "EDIT");
+                    w.kind = Widget::Kind::Action;
+                    w.action = TouchAction::Aim;
+                    add(w, "drive.aim");
+                }
+        """)
+        sub("src/gt4r/app/screen_touch_editor.cpp", '{"drive.look", "Look back"},\n',
+            '{"drive.look", "Look back"},\n    {"drive.aim", "Aim camera"},\n')
+
+        # The app: EDIT turns aiming on and off; while on, which camera buttons are held.
+        ah = "src/gt4r/app/app.h"
+        sub(ah, "    const std::optional<std::array<float, 2>>& touch_look() const { return touch_look_; }\n",
+            """    const std::optional<std::array<float, 2>>& touch_look() const { return touch_look_; }
+            // Aiming the camera (EDIT), the buttons held: {forward, right, up, turn right, tilt up, reset, zoom in, FOLLOW tapped}, -1 .. 1.
+            const std::optional<std::array<float, 8>>& touch_aim() const { return touch_aim_; }
+            void set_aim_follow(bool on) { aim_follow_ = on; } // (the FOLLOW button's label)
+        """)
+        sub(ah, "    std::optional<std::array<float, 2>> touch_look_; // (touch_look)\n",
+            """    std::optional<std::array<float, 2>> touch_look_; // (touch_look)
+            std::optional<std::array<float, 8>> touch_aim_;  // (touch_aim)
+            bool cam_mode_ = false, aim_follow_ = true;
+        """)
+        ac = "src/gt4r/app/app.cpp"
+        sub(ac, "            if (player == 0) touch_camera_ = touch_look_back_ = false, touch_look_.reset();\n",
+            "            if (player == 0) touch_camera_ = touch_look_back_ = false, touch_look_.reset(), touch_aim_.reset();\n")
+        sub(ac, "                touch_look_ = input::take_touch_look(touch_.controls(), ov);\n",
+            """                touch_look_ = input::take_touch_look(touch_.controls(), ov);
+                        const bool driving = touch_.controls().layout() == gt3r::TouchLayout::Driving;
+                        if (driving && touch_.controls().action_pressed(gt3r::TouchAction::Aim)) cam_mode_ = !cam_mode_;
+                        if (!driving) cam_mode_ = false;
+                        if (cam_mode_) {
+                            std::array<float, 8> move{};
+                            for (const auto& w : touch_.controls().widgets()) {
+                                if (!w.active) continue;
+                                const std::string_view key = w.key;
+                                if (key == "aim.fwd") move[0] += 1;
+                                else if (key == "aim.back") move[0] -= 1;
+                                else if (key == "aim.right") move[1] += 1;
+                                else if (key == "aim.left") move[1] -= 1;
+                                else if (key == "aim.up") move[2] += 1;
+                                else if (key == "aim.down") move[2] -= 1;
+                                else if (key == "aim.lright") move[3] += 1;
+                                else if (key == "aim.lleft") move[3] -= 1;
+                                else if (key == "aim.lup") move[4] += 1;
+                                else if (key == "aim.ldown") move[4] -= 1;
+                                else if (key == "aim.reset") move[5] = 1;
+                                else if (key == "aim.zin") move[6] += 1;
+                                else if (key == "aim.zout") move[6] -= 1;
+                            }
+                            if (touch_.controls().action_pressed(gt3r::TouchAction::AimFollow)) move[7] = 1;
+                            touch_aim_ = move;
+                            touch_look_.reset();
+                        }
+                        touch_.controls().set_aim_follow(aim_follow_);
+                        touch_.controls().set_aiming(cam_mode_);
+        """)
+
+        # The race: the player's own camera "My camera", moved and turned by the buttons, the race held still meanwhile.
+        race = "src/gt4r/app/screen_race.cpp"
+        sub(race, "    // [cameras] race_views: the game's three views, or ours as well; in_car_shake.\n", """    // EDIT: the player's own camera "My camera", moved and turned by the on-screen buttons.
+            bool aiming() const { return aiming_; }
+            float zoom() const { return zoom_; }
+            void aim_camera(App& app, const std::array<float, 8>& m) {
+                if (opening() || opening_tv() || watched_ || replaying_) return;
+                using gt3r::race::CustomCamera;
+                constexpr const char* kName = "My camera";
+                constexpr float kFov = 47.9f, kTan = 0.44416f; // the game's lens (degrees) and its tan(half)
+                auto own = std::find_if(customs_.begin(), customs_.end(), [&](const CustomCamera& c) { return c.name == kName; });
+                if (own == customs_.end()) {
+                    const std::vector<CustomCamera> all = gt3r::race::load_custom_cameras(app.config());
+                    const auto kept = std::find_if(all.begin(), all.end(), [&](const CustomCamera& c) { return c.name == kName; });
+                    CustomCamera c;
+                    if (kept != all.end()) c = *kept;
+                    else if (all.size() < size_t(CustomCamera::kMaxCameras)) c.id = gt3r::race::new_custom_camera_id(all), c.name = kName, c.mount = CustomCamera::Mount::Body;
+                    else return;
+                    c.enabled = true;
+                    customs_.push_back(c);
+                    own = customs_.end() - 1;
+                }
+                if (mount_ != race::DriveCamera::kCustom + own->id) mount_ = race::DriveCamera::kCustom + own->id, view_cut_ = true;
+                const Uint64 now = SDL_GetTicks();
+                const float dt = aiming_ ? std::min(float(now - aim_ms_) / 1000.0f, 0.05f) : 0.0f;
+                aim_ms_ = now, aiming_ = true;
+                if (own->mount != CustomCamera::Mount::Body) own->mount = CustomCamera::Mount::Follow;
+                if (m[7] > 0) own->mount = own->mount == CustomCamera::Mount::Body ? CustomCamera::Mount::Follow : CustomCamera::Mount::Body, view_cut_ = true;
+                app.set_aim_follow(own->mount == CustomCamera::Mount::Body);
+                if (m[5] > 0) own->offset = {0.0f, 0.7f, 6.0f}, own->yaw = own->pitch = own->roll = 0, own->fov = kFov;
+                // Forward and sideways go the way the camera faces, level; offset: x right, y up, z back.
+                const float yaw = own->yaw * 0.0174533f, sn = std::sin(yaw), cs = std::cos(yaw), step = 3.0f * dt;
+                const auto moved = [](float v, float by, float lo, float hi) { return std::clamp(v + by, std::min(v, lo), std::max(v, hi)); };
+                own->offset.x = moved(own->offset.x, (m[0] * sn + m[1] * cs) * step, -15.0f, 15.0f);
+                own->offset.z = moved(own->offset.z, (-m[0] * cs + m[1] * sn) * step, -15.0f, 25.0f);
+                own->offset.y = moved(own->offset.y, m[2] * 1.5f * dt, -0.9f, 10.0f);
+                gt3r::race::look_camera(*own, m[3] * 1.0f * dt, m[4] * 0.7f * dt);
+                if (m[6] != 0) { // zoom: 1x the game's lens, held: three times nearer or wider a second, 0.1x .. 3x
+                    const float t = std::tan(own->fovy() * 0.5f) * std::pow(3.0f, -m[6] * dt);
+                    own->fov = 2 * std::atan(std::clamp(t, kTan / 3.0f, kTan / 0.1f)) / 0.0174533f;
+                }
+                zoom_ = kTan / std::tan(own->fovy() * 0.5f);
+                own->clamp();
+            }
+            void keep_aim(App& app) {
+                aiming_ = false;
+                const auto own = custom();
+                if (!own) return;
+                std::vector<gt3r::race::CustomCamera> all = gt3r::race::load_custom_cameras(app.config());
+                auto at = std::find_if(all.begin(), all.end(), [&](const gt3r::race::CustomCamera& c) { return c.id == own->id; });
+                if (at != all.end()) *at = *own;
+                else all.push_back(*own);
+                gt3r::race::save_custom_cameras(app.config(), all);
+                app.config().set("cameras", "last_view", std::to_string(race::DriveCamera::kCustom + own->id));
+                app.save_config();
+            }
+            // [cameras] race_views: the game's three views, or ours as well; in_car_shake.
+        """)
+        # (the build source's customs_ line already carries a comment, so match the whole line loosely)
+        import re
+        _p = Path(race)
+        _s = _p.read_text(encoding="utf-8")
+        _pat = re.compile(r"(?m)^([ \t]*std::vector<[^>\n]*CustomCamera>\s+customs_;[^\n]*\n)")
+        assert len(_pat.findall(_s)) == 1, "customs_ declaration not found in screen_race.cpp"
+        _s = _pat.sub(lambda m: m.group(1) + "    bool aiming_ = false; // (aim_camera)\n"
+                                             "    Uint64 aim_ms_ = 0;\n"
+                                             "    float zoom_ = 1; // (the camera being aimed: 1 the game's lens)\n", _s, count=1)
+        _p.write_text(_s, encoding="utf-8")
+        sub(race, "if (touch_look_) player_input_.stick[2] = (*app.touch_look())[0], player_input_.stick[3] = (*app.touch_look())[1]; // (and the look around)\n",
+            """if (touch_look_) player_input_.stick[2] = (*app.touch_look())[0], player_input_.stick[3] = (*app.touch_look())[1]; // (and the look around)
+                if (mine && app.touch_aim()) {
+                    const bool was = race_->aiming();
+                    race_->aim_camera(app, *app.touch_aim());
+                    if (!was && race_->aiming() && !online_) race_->pause_sound(true);
+                } else if (race_->aiming()) {
+                    race_->keep_aim(app);
+                    if (!online_ && !paused_) race_->pause_sound(false);
+                }
+        """)
+        sub(race, "    void run_steps(App& app, double dt) {\n",
+            """    void run_steps(App& app, double dt) {
+                // (Aiming the camera: the race stands still, so the car does not drive on by itself.)
+                if (race_->aiming() && !online_ && !export_ && benchmark_ == nullptr) {
+                    feedback_.stop(app.input(), 0);
+                    return;
+                }
+        """)
+        sub(race, "if (setup_.hud && !monitor_up && (", "if (setup_.hud && !race_->aiming() && !monitor_up && (")
+        sub(race, "            race_->render(ui, {0, 0, ui.width(), float(Ui::kHeight)}, look_back_, !quick_);\n",
+            "            race_->render(ui, {0, 0, ui.width(), float(Ui::kHeight)}, look_back_, !quick_);\n"
+            "            if (race_->aiming() && !quick_) {\n"
+            "                char line[64];\n"
+            "                std::snprintf(line, sizeof(line), \"HOLD a button, OK = done    ZOOM %.1fx\", double(race_->zoom()));\n"
+            "                ui.text_center(62, line, colors::kAccent);\n"
+            "            }\n")
+        # (a camera fixed to the car but well away from it is heard from outside, as the chase view is)
+        sub("src/gt4r/race/drive_camera.cpp", "    p.heard_in_car = c.mount != Mount::Follow;\n",
+            "    p.heard_in_car = c.mount != Mount::Follow && !(c.mount == Mount::Body && render::length(c.offset) > 2.5f);\n")
+        sub(race, "(custom() && custom()->mount == gt3r::race::CustomCamera::Mount::Follow);",
+            "(custom() && (custom()->mount == gt3r::race::CustomCamera::Mount::Follow || custom()->mount == gt3r::race::CustomCamera::Mount::Body));")
+        print("kamera bisa diatur terpasang")
+        CAM
+    - name: Komentator di balapan dan replay
+      script: |
+        python3 - <<'KOMEN'
+        from pathlib import Path
+
+        def sub(path, old, new):
+            p = Path(path)
+            s = p.read_text(encoding="utf-8")
+            assert s.count(old) == 1, f"{path}: bagian yang dicari tidak pas ({s.count(old)})"
+            p.write_text(s.replace(old, new), encoding="utf-8")
+
+        race = "src/gt4r/app/screen_race.cpp"
+
+        logic = r"""#ifdef SDL_PLATFORM_IOS
+        // Commentator (iPhone), in races and replays: talks only about what the race's own data shows.
+        // The race engineer always comes first: the commentator waits for him and is cut off when he speaks.
+        #include <exception>
+        #include <map>
+        #include <string>
+        #include <vector>
+        #include "gt4r/app/car_picker.h"
+        extern "C" void gt4r_ios_commentate(const char* words);
+        extern "C" bool gt4r_ios_engineer_busy();
+        extern "C" bool gt4r_ios_commentator_busy();
+
+        namespace {
+        // The car's maker ("Toyota") is all the voices say; the car's short name only when no maker is known.
+        std::string car_brand(gt4r::App* app, const std::string& label, const std::string& fallback) {
+            static std::map<std::string, std::string> kept;
+            if (const auto it = kept.find(label); it != kept.end()) return it->second;
+            std::string brand;
+            if (app) {
+                try {
+                    if (const gt4r::CarCatalog::Car* car = gt4r::CarCatalog::of(*app)->find(label)) brand = car->maker;
+                } catch (const std::exception&) {
+                }
+            }
+            return kept[label] = brand.empty() ? fallback : brand;
+        }
+
+        struct CommentNow {
+            size_t target = 0;
+            std::vector<std::string> names;
+            std::vector<int> places;
+            int lap = 1, laps = 0, kmh = 0;
+            bool live = false, no_lap = false, finished = false, off = false, side = false, braking = false;
+            double time = 0;                       // race time of the picture shown, seconds
+            float front_gap = -1, back_gap = -1;   // seconds to the car ahead and behind, -1: none
+        };
+
+        void commentate(const CommentNow& n) {
+            static Uint64 last_call = 0, talk_at = 0, engineer_at = 0, place_since = 0, hold_until = 0;
+            static double last_time = 0, battle_at = -100, off_at = -100, side_at = -100, brake_at = -100;
+            static int place = 0, seen = 0, lap = 0, leader = -1, turn = 0, last_kind = -1;
+            static size_t target = 0;
+            static bool finished = false, was_live = false, intro = false, new_car = false;
+
+            const Uint64 ms = SDL_GetTicks();
+            const int count = int(n.names.size());
+            if (n.target >= n.names.size() || n.places.size() != n.names.size()) return;
+            const std::string& me = n.names[n.target];
+            const int now_place = n.places[n.target];
+            auto at_place = [&](int p) {
+                for (int i = 0; i < count; ++i)
+                    if (n.places[i] == p) return i;
+                return -1;
+            };
+            auto say = [&](const std::string& words) {
+                gt4r_ios_commentate(words.c_str());
+                talk_at = ms, hold_until = ms + 700;
+            };
+            auto nth = [](int p) {
+                const int t = p % 100, u = p % 10;
+                return std::to_string(p) + (t > 10 && t < 14 ? "th" : u == 1 ? "st" : u == 2 ? "nd" : u == 3 ? "rd" : "th");
+            };
+            auto seconds = [](float g) {
+                const int tenths = int(g * 10.0f + 0.5f);
+                if (tenths < 1) return std::string("less than a tenth of a second");
+                return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " seconds";
+            };
+            const int first = at_place(1);
+            auto rival = [&](int i) { return n.names[i] == me ? "other " + n.names[i] : n.names[i]; };
+
+            const bool opened = last_call == 0 || n.live != was_live || (ms - last_call > 1500 && std::fabs(n.time - last_time) > 1.0) ||
+                                (n.live && n.time < last_time - 3.0); // a new race or replay
+            const bool jumped = !opened && (n.time < last_time - 0.5 || n.time > last_time + 4.0); // scrubbed
+            const bool switched = n.target != target;
+            last_call = ms, last_time = n.time, was_live = n.live;
+            if (opened || jumped || switched) {
+                target = n.target, place = seen = now_place, lap = n.lap, leader = first, finished = n.finished;
+                battle_at = off_at = side_at = brake_at = -100;
+                talk_at = ms;
+                if (opened) intro = true, new_car = false;
+                else if (switched && !jumped) new_car = true;
+                return;
+            }
+
+            if (gt4r_ios_engineer_busy()) engineer_at = ms;
+            const bool talking = gt4r_ios_commentator_busy() || ms < hold_until;
+            const bool clear = engineer_at == 0 || ms - engineer_at >= 1200; // the engineer has finished
+            if (talking || !clear) talk_at = ms;
+            if (!clear) return;
+            if (n.finished && !finished) { // the flag cuts in
+                finished = true, intro = new_car = false, place = seen = now_place;
+                if (count == 1) say("Chequered flag! The " + me + " crosses the line.");
+                else if (now_place == 1) say("Yes! The " + me + " wins the race! What a drive!");
+                else say("Chequered flag! The " + me + " finishes in " + nth(now_place) + " place.");
+                return;
+            }
+            if (talking || finished) return;
+            if (intro || new_car) {
+                std::string words = !intro ? "Now we are with the " : n.live ? "Welcome to the race! We are following the " : "Welcome to the replay. We are following the ";
+                words += me;
+                if (count > 1) words += ", running " + nth(now_place) + " of " + std::to_string(count);
+                intro = new_car = false;
+                say(words + ".");
+                return;
+            }
+            if (now_place != seen) seen = now_place, place_since = ms;
+            if (count > 1 && first >= 0 && leader >= 0 && first != leader) {
+                const bool lost = size_t(leader) == n.target;
+                leader = first;
+                if (lost || size_t(first) == n.target) place = seen = now_place;
+                say(lost ? "Unbelievable! The " + rival(first) + " snatches the lead from the " + me + "!" : "Look at that! We have a new leader, the " + (size_t(first) == n.target ? me : rival(first)) + "!");
+            } else if (seen != place && ms - place_since >= 700) {
+                const bool up = seen < place, one = seen - place == 1 || place - seen == 1;
+                const int other = one ? at_place(up ? seen + 1 : seen - 1) : -1;
+                std::string words;
+                if (up) words = "What a move! The " + me + (other >= 0 ? " gets past the " + rival(other) : std::string(" is on the move")) + "! Up into ";
+                else words = "Oh! " + (other >= 0 ? "The " + rival(other) + " finds a way past the " + me : "The " + me + " is losing ground") + ". Down to ";
+                place = seen;
+                say(words + nth(seen) + " place.");
+            } else if (n.off && n.time - off_at > 8) {
+                off_at = n.time;
+                say(turn % 2 ? "Oh no! The " + me + " is off the road!" : "Disaster! The " + me + " runs wide and into the rough!");
+            } else if (!n.live && !n.no_lap && n.laps > 1 && n.lap != lap) { // (live: the engineer reads the laps)
+                const bool next = n.lap > lap && n.lap <= n.laps;
+                lap = n.lap;
+                if (next && n.lap == n.laps) say("Here we go! Final lap! This is it!");
+                else if (next) say("That is lap " + std::to_string(n.lap) + " of " + std::to_string(n.laps) + " under way.");
+            } else if (!n.live && n.side && n.time - side_at > 10) { // (live: the spotter calls it)
+                side_at = n.time;
+                say("Side by side! Neither one gives an inch!");
+            } else if (now_place > 1 && n.front_gap >= 0 && n.front_gap < 0.5f && n.time > 5 && n.time - battle_at > 10) {
+                const int front = at_place(now_place - 1);
+                if (front >= 0) battle_at = n.time, say("Look at this! The " + me + " is right on the tail of the " + rival(front) + ". What a battle!");
+            } else if (n.braking && n.time - brake_at > 15) {
+                brake_at = n.time;
+                say(turn % 2 ? "Hard on the brakes! That is very late!" : "Big braking from the " + me + "!");
+            } else if (n.time > 3 && ms - talk_at >= Uint64(n.live ? 3500 : 2200)) { // fill the silence with what is true now
+                const int front = at_place(now_place - 1), back = at_place(now_place + 1);
+                for (int k = 0; k < 6; ++k) {
+                    const int kind = (turn + k) % 6;
+                    if (kind == last_kind) continue;
+                    std::string words;
+                    if (kind == 0 && n.kmh >= 200) words = "Look at that speed! " + std::to_string(n.kmh) + " kilometres an hour!";
+                    else if (kind == 0 && n.kmh >= 80) words = std::to_string(n.kmh) + " kilometres an hour on the clock for the " + me + ".";
+                    else if (kind == 1 && front >= 0 && n.front_gap >= 0)
+                        words = n.front_gap < 1.0f ? "The " + rival(front) + " is right there, only " + seconds(n.front_gap) + " ahead!"
+                                                   : "The " + rival(front) + " is " + seconds(n.front_gap) + " up the road.";
+                    else if (kind == 2 && back >= 0 && n.back_gap >= 0)
+                        words = n.back_gap < 1.0f ? "Pressure! The " + rival(back) + " is only " + seconds(n.back_gap) + " behind!"
+                                                  : "Behind them, the " + rival(back) + " sits " + seconds(n.back_gap) + " back.";
+                    else if (kind == 3 && count > 1 && first >= 0)
+                        words = now_place == 1 ? "The " + me + " leads the way, and looking good out in front."
+                                               : "The " + me + " runs " + nth(now_place) + ", while the " + rival(first) + " leads the race.";
+                    else if (kind == 4 && !n.no_lap && n.laps > 1 && n.laps - n.lap >= 1)
+                        words = std::to_string(n.laps - n.lap) + (n.laps - n.lap == 1 ? " lap" : " laps") + " to go after this one.";
+                    else if (kind == 5 && n.kmh >= 80)
+                        words = turn % 2 ? "The " + me + " is really pushing now." : "Great driving to watch here.";
+                    if (words.empty()) continue;
+                    last_kind = kind, turn = turn + k + 1;
+                    say(words);
+                    break;
+                }
+            }
+        }
+        }  // namespace
+        #endif
+
+        """
+
+        sub(race, "namespace {\nvoid spotter_say(const char* words) {", logic + "namespace {\nvoid spotter_say(const char* words) {")
+
+        sub(race, "        h.finished = flow.player_finished();\n", """        h.finished = flow.player_finished();
+        #ifdef SDL_PLATFORM_IOS
+                if (!menu_scene_ && !demonstrating() && (replaying() || !replaying_) && target < cars.size()) {
+                    CommentNow c;
+                    c.target = target, c.lap = h.lap, c.laps = h.laps, c.no_lap = h.no_lap, c.live = !replaying_;
+                    for (size_t i = 0; i < cars.size(); ++i) c.names.push_back(car_brand(app_, world_->car_label(i), world_->car_short_name(i))), c.places.push_back(flow.place(i));
+                    c.finished = flow.car(target).finished;
+                    c.time = double(flow.steps_since_start()) * step_length();
+                    const float speed = std::fabs(cars[target].speed);
+                    c.kmh = int(speed * 3.6f);
+                    c.braking = cars[target].brake > 0.8f && speed > 45.0f;
+                    int off = 0, kerb = 0;
+                    for (const race::WheelState& w : cars[target].wheels) {
+                        if (!w.on_ground) continue;
+                        if (world_->soft_material(w.material)) ++off;
+                        if (w.surface & 1) ++kerb;
+                    }
+                    c.off = off >= 3 && kerb == 0 && speed > 8.0f;
+                    for (const HudState::Blip& b : h.radar)
+                        if (std::fabs(b.x) > 1.0f && std::fabs(b.x) < 4.0f && std::fabs(b.z) < 3.0f && speed > 8.0f) c.side = true;
+                    for (const HudState::Rel& r : h.relative) {
+                        if (r.me) continue;
+                        if (r.place == flow.place(target) - 1) c.front_gap = std::fabs(r.gap);
+                        if (r.place == flow.place(target) + 1) c.back_gap = std::fabs(r.gap);
+                    }
+                    commentate(c);
+                }
+        #endif
+        """)
+
+        sub(race, "            const EngineerBoard board = engineer_update(n);\n",
+            "#ifdef SDL_PLATFORM_IOS\n"
+            "            for (size_t i = 0; i < cars.size(); ++i)\n"
+            "                if (n.has_front && flow.place(i) == h.place - 1) n.front_name = car_brand(app_, world_->car_label(i), n.front_name);\n"
+            "#endif\n"
+            "            const EngineerBoard board = engineer_update(n);\n")
+
+        voices = Path("src/gt4r/app/spotter_ios.mm")
+        assert voices.exists(), "spotter_ios.mm belum dibuat"
+        voices.write_text("""// Race engineer and commentator voices on iPhone. The engineer comes first.
+        #import <AVFoundation/AVFoundation.h>
+        #include <string>
+
+        static AVSpeechSynthesizer* engineer = nil;
+        static AVSpeechSynthesizer* commentator = nil;
+
+        extern "C" bool gt4r_ios_engineer_busy() { return engineer.speaking; }
+        extern "C" bool gt4r_ios_commentator_busy() { return commentator.speaking; }
+
+        extern "C" void gt4r_ios_say(const char* words) {
+            @autoreleasepool {
+                static AVSpeechSynthesisVoice* voice = nil;
+                if (!engineer) {
+                    engineer = [[AVSpeechSynthesizer alloc] init];
+                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+                }
+                if (!words) return;
+                const bool add = words[0] == '+'; // '+' waits its turn, anything else cuts in
+                NSString* text = [NSString stringWithUTF8String:words + (add ? 1 : 0)];
+                if (text.length == 0) return;
+                if (commentator.speaking) [commentator stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                if (!add && engineer.speaking) [engineer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
+                line.voice = voice;
+                line.rate = 0.55f;
+                line.volume = 1.0f;
+                [engineer speakUtterance:line];
+            }
+        }
+
+        static void gt4r_call(AVSpeechSynthesisVoice* voice, const std::string& part, float pitch, float rate) {
+            NSString* text = [NSString stringWithUTF8String:part.c_str()];
+            if (text.length == 0) return;
+            AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
+            line.voice = voice;
+            line.pitchMultiplier = pitch;
+            line.rate = rate;
+            line.volume = 1.0f;
+            [commentator speakUtterance:line];
+        }
+
+        extern "C" void gt4r_ios_commentate(const char* words) {
+            @autoreleasepool {
+                static AVSpeechSynthesisVoice* voice = nil;
+                if (!commentator) {
+                    commentator = [[AVSpeechSynthesizer alloc] init];
+                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-GB"];
+                    for (AVSpeechSynthesisVoice* v in [AVSpeechSynthesisVoice speechVoices]) // a downloaded better voice, if any
+                        if ([v.language isEqualToString:@"en-GB"] && v.quality > voice.quality) voice = v;
+                }
+                if (!words || engineer.speaking) return;
+                if (commentator.speaking) [commentator stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                const std::string all = words;
+                const size_t bang = all.find('!');
+                if (bang == std::string::npos) {
+                    gt4r_call(voice, all, 1.0f, 0.52f); // calm
+                } else {
+                    gt4r_call(voice, all.substr(0, bang + 1), 1.5f, 0.56f); // the shout
+                    gt4r_call(voice, all.substr(bang + 1), 1.25f, 0.57f);
+                }
+            }
+        }
+        """, encoding="utf-8")
+        print("komentator (balapan dan replay) terpasang")
+        KOMEN
+    - name: Efek cahaya matahari
+      script: |
+        python3 - <<'SUN'
+        from pathlib import Path
+
+        p = Path("engine/gt3r/src/race/sun_glare.cpp")
+        s = p.read_text(encoding="utf-8")
+        mark = "    b.add_rect(&tex_, SDL_FRect{px - half, py - half, 2 * half, 2 * half}, rgba);\n"
+        assert s.count(mark) == 1, "sun_glare.cpp beda dari perkiraan"
+        extra = r"""
+            // Extra sunlight: a warm halo, rays, lens reflections and a faint wash, all fading with how much
+            // of the sun the scenery and the cars leave in sight.
+            {
+                const float v = std::clamp(visibility, 0.0f, 1.0f);
+                const float mx = rect.x + rect.w * 0.5f, my = rect.y + rect.h * 0.5f;
+                const float away = std::hypot(px - mx, py - my) / (0.5f * std::hypot(rect.w, rect.h));
+                const float facing = std::clamp(1.0f - away, 0.0f, 1.0f); // 1: looking straight at the sun
+                using Vertex = render::ScreenBatch::Vertex;
+                auto put = [](Vertex& q, float x, float y, float r, float g, float bl, float a) {
+                    q.x = x, q.y = y, q.rgba[0] = r, q.rgba[1] = g, q.rgba[2] = bl, q.rgba[3] = a;
+                };
+                auto disc = [&](float x, float y, float radius, int sides, float r, float g, float bl, float inside, float edge) {
+                    std::vector<Vertex> vs(size_t(sides) + 1);
+                    std::vector<u32> is;
+                    put(vs[0], x, y, r, g, bl, inside);
+                    for (int i = 0; i < sides; ++i) {
+                        const float t = 6.2831853f * float(i) / float(sides);
+                        put(vs[size_t(i) + 1], x + std::cos(t) * radius, y + std::sin(t) * radius, r, g, bl, edge);
+                        is.insert(is.end(), {0u, u32(i + 1), u32((i + 1) % sides + 1)});
+                    }
+                    b.add(nullptr, vs.data(), vs.size(), is.data(), is.size());
+                };
+                disc(px, py, rect.h * 0.42f, 48, 1.0f, 0.78f, 0.45f, 0.28f * v, 0.0f); // halo
+                disc(px, py, rect.h * 0.11f, 32, 1.0f, 0.94f, 0.80f, 0.45f * v, 0.0f); // bright core
+                for (int i = 0; i < 12; ++i) {                                         // rays, turning as the view does
+                    const float t = 6.2831853f * float(i) / 12.0f + (px + py) * 0.0015f;
+                    const float len = rect.h * (i % 3 == 0 ? 0.55f : i % 3 == 1 ? 0.26f : 0.36f), wide = rect.h * 0.008f;
+                    const float c = std::cos(t), s = std::sin(t);
+                    Vertex ray[3];
+                    put(ray[0], px - s * wide, py + c * wide, 1.0f, 0.90f, 0.65f, 0.18f * v);
+                    put(ray[1], px + s * wide, py - c * wide, 1.0f, 0.90f, 0.65f, 0.18f * v);
+                    put(ray[2], px + c * len, py + s * len, 1.0f, 0.85f, 0.55f, 0.0f);
+                    const u32 one[3] = {0, 1, 2};
+                    b.add(nullptr, ray, 3, one, 3);
+                }
+                // Lens reflections on the line from the sun through the middle of the picture.
+                struct Ghost { float at, size, r, g, b; };
+                static const Ghost ghosts[] = {{0.55f, 0.030f, 0.55f, 0.80f, 1.0f}, {0.95f, 0.060f, 0.60f, 1.0f, 0.65f},
+                                               {1.30f, 0.022f, 1.0f, 0.70f, 0.40f}, {1.65f, 0.100f, 0.55f, 0.65f, 1.0f},
+                                               {2.05f, 0.045f, 1.0f, 0.80f, 0.55f}};
+                const float seen = v * (0.4f + 0.6f * facing);
+                for (const Ghost& gh : ghosts)
+                    disc(px + (mx - px) * gh.at, py + (my - py) * gh.at, rect.h * gh.size, 6, gh.r, gh.g, gh.b, 0.05f * seen, 0.13f * seen);
+                const float wash = 0.12f * v * facing * facing;
+                if (wash > 0.004f) {
+                    Vertex q[4];
+                    put(q[0], rect.x, rect.y, 1.0f, 0.80f, 0.50f, wash);
+                    put(q[1], rect.x + rect.w, rect.y, 1.0f, 0.80f, 0.50f, wash);
+                    put(q[2], rect.x + rect.w, rect.y + rect.h, 1.0f, 0.80f, 0.50f, wash);
+                    put(q[3], rect.x, rect.y + rect.h, 1.0f, 0.80f, 0.50f, wash);
+                    const u32 two[6] = {0, 1, 2, 0, 2, 3};
+                    b.add(nullptr, q, 4, two, 6);
+                }
+            }
+        """
+        p.write_text(s.replace(mark, mark + extra), encoding="utf-8")
+        print("efek cahaya matahari terpasang")
+        SUN
+    - name: Setir mobil ikut belok
+      script: |
+        python3 - <<'STEER'
+        from pathlib import Path
+
+        def sub(path, old, new):
+            p = Path(path)
+            s = p.read_text(encoding="utf-8")
+            assert s.count(old) == 1, f"{path}: bagian yang dicari tidak pas ({s.count(old)}): {old[:60]}"
+            p.write_text(s.replace(old, new), encoding="utf-8")
+
+        # Model loader: a car body's steering wheel can be loaded apart from the rest, found by its name.
+        gh = "engine/gt3r/src/formats/model/gltf.h"
+        sub(gh, "    bool car_body = false;\n",
+            """    bool car_body = false;
+            // The steering wheel (nodes, meshes or materials named after it): 0 loaded with the rest, 1 left out, 2 alone.
+            int steering = 0;
+        """)
+        sub(gh, "// Mesh \"body\" (all materials), plus",
+            """// The names of the file's parts (nodes with a mesh, and materials), for the log.
+        std::string glb_part_names(ByteSpan file);
+
+        // Mesh "body" (all materials), plus""")
+
+        gc = "engine/gt3r/src/formats/model/gltf.cpp"
+        sub(gc, "scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, std::vector<LiveryPart>* parts) {\n",
+            """// Whether a node's, mesh's or material's name is a steering wheel's ("STEER_HR", "steering_wheel", "volante").
+        bool names_steering(const std::string& name) {
+            const std::string n = lower(name);
+            for (const char* no : {"column", "power", "pump", "fluid", "rack", "tank", "arm", "rod"})
+                if (n.find(no) != std::string::npos) return false;
+            for (const char* yes : {"steer", "volant", "lenkrad", "stwheel", "stw_"})
+                if (n.find(yes) != std::string::npos) return true;
+            return false;
+        }
+
+        scene::Model load(ByteSpan d, const GlbOptions& opt, const std::string& name, std::vector<LiveryPart>* parts) {
+        """)
+        sub(gc, "    bool counting = true;\n    std::function<void(int, const Mat4&, int, int)> visit = [&](int n, const Mat4& parent, int lod, int depth) {\n",
+            """    bool counting = true;
+            bool under_steering = false; // inside a node named after the steering wheel
+            std::function<void(int, const Mat4&, int, int)> visit = [&](int n, const Mat4& parent, int lod, int depth) {
+        """)
+        sub(gc, """        if (node.has("mesh")) {
+                    if (counting) levels.insert(node_lod);
+                    else if (const int at = node_lod - *levels.begin(); at < int(kMaxLods))
+                        for (const Value& prim : g.doc["meshes"][size_t(node["mesh"].integer())]["primitives"].items())
+                            add_primitive(prim, world, at);
+                }
+                for (const Value& c : node["children"].items()) visit(c.integer(), world, node_lod, depth + 1);
+        """, """        const bool above = under_steering;
+                under_steering = above || names_steering(node["name"].string());
+                if (node.has("mesh")) {
+                    if (counting) levels.insert(node_lod);
+                    else if (const int at = node_lod - *levels.begin(); at < int(kMaxLods)) {
+                        const Value& mesh = g.doc["meshes"][size_t(node["mesh"].integer())];
+                        const bool wheel_mesh = under_steering || names_steering(mesh["name"].string());
+                        for (const Value& prim : mesh["primitives"].items()) {
+                            const bool wheel = wheel_mesh || names_steering(g.doc["materials"][size_t(prim["material"].integer(-1))]["name"].string());
+                            if (opt.steering == 0 || (opt.steering == 2) == wheel) add_primitive(prim, world, at);
+                        }
+                    }
+                }
+                for (const Value& c : node["children"].items()) visit(c.integer(), world, node_lod, depth + 1);
+                under_steering = above;
+        """)
+        sub(gc, "std::vector<std::string> glb_layers(ByteSpan d)",
+            """std::string glb_part_names(ByteSpan file) {
+            const Glb g = parse_glb(file);
+            std::string out = "nodes:";
+            for (const Value& n : g.doc["nodes"].items())
+                if (n.has("mesh") && out.size() < 900) out += " " + n["name"].string();
+            out += " | materials:";
+            for (const Value& m : g.doc["materials"].items())
+                if (out.size() < 1700) out += " " + m["name"].string();
+            return out;
+        }
+
+        std::vector<std::string> glb_layers(ByteSpan d)""")
+
+        # The car: a body of its own draws its steering wheel as a part that turns about its own middle.
+        cv = "src/gt4r/race/car_visual.cpp"
+        sub(cv, "scene::Model own_body(const ModCarBody& b, const CarSpec& spec, const std::string& name, bool generate_lods, int spoiler, std::vector<SpeedPose>& poses) {\n",
+            """// A body of its own's steering wheel: its model, and the frame it turns in (z: the column, towards the driver).
+        struct OwnSteering {
+            scene::Model model;
+            std::array<float, 16> pivot{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // (row vectors)
+            float axle = 0; // the axle above the middle of its box
+        };
+
+        // A steering wheel merged into the rest of the body, found by its shape: at a driver's place, several loose pieces that
+        // mirror each other about one middle (grips, spokes, buttons). The wheel is every loose piece inside their box. Takes
+        // those triangles out of the body (its full-detail level) into `w`. The body still stands on y = 0 here, x to the car's
+        // right, z to its back.
+        bool wheel_by_shape(scene::Model& body, OwnSteering& w) {
+            const scene::Mesh* solid = nullptr;
+            for (const scene::Mesh& mesh : body.meshes)
+                if (mesh.lod <= 0 && mesh.name == "body") solid = &mesh;
+            if (!solid) return false;
+            // Loose pieces: triangles joined where their corners are in one place (0.1 mm).
+            const auto place = [](const float* p) {
+                uint64_t key = 0;
+                for (int k = 0; k < 3; ++k) key = key << 21 | (uint64_t(std::llround(p[k] * 10000.0f) + (1 << 20)) & 0x1FFFFF);
+                return key;
+            };
+            std::unordered_map<uint64_t, int> at;
+            std::vector<int> parent, corner(solid->vertices.size());
+            for (size_t i = 0; i < solid->vertices.size(); ++i) {
+                const auto [it, fresh] = at.try_emplace(place(solid->vertices[i].pos), int(parent.size()));
+                if (fresh) parent.push_back(it->second);
+                corner[i] = it->second;
+            }
+            const auto root = [&parent](int x) {
+                while (parent[size_t(x)] != x) x = parent[size_t(x)] = parent[size_t(parent[size_t(x)])];
+                return x;
+            };
+            for (size_t t = 0; t + 2 < solid->indices.size(); t += 3) {
+                const int a = root(corner[solid->indices[t]]);
+                for (size_t k = 1; k < 3; ++k) parent[size_t(root(corner[solid->indices[t + k]]))] = a;
+            }
+            struct Piece {
+                float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+                int triangles = 0;
+                float mid(int k) const { return 0.5f * (lo[k] + hi[k]); }
+                float size(int k) const { return hi[k] - lo[k]; }
+            };
+            std::unordered_map<int, Piece> pieces;
+            for (size_t t = 0; t + 2 < solid->indices.size(); t += 3) {
+                Piece& p = pieces[root(corner[solid->indices[t]])];
+                ++p.triangles;
+                for (size_t c = 0; c < 3; ++c)
+                    for (int k = 0; k < 3; ++k) {
+                        const float v = solid->vertices[solid->indices[t + c]].pos[k];
+                        p.lo[k] = std::min(p.lo[k], v), p.hi[k] = std::max(p.hi[k], v);
+                    }
+            }
+            // The small pieces where a driver sits, then the pairs of them that mirror each other left to right.
+            std::vector<const Piece*> near;
+            for (const auto& [id, p] : pieces) {
+                const float x = std::fabs(p.mid(0)), size = std::max({p.size(0), p.size(1), p.size(2)});
+                if (x > 0.08f && x < 0.65f && p.mid(1) > 0.5f && p.mid(1) < 1.05f && p.mid(2) > -0.75f && p.mid(2) < 0.45f && size > 0.015f && size < 0.3f &&
+                    p.triangles >= 12)
+                    near.push_back(&p);
+            }
+            if (near.size() > 3000) return false;
+            struct Pair {
+                float mid[3];
+                int triangles;
+                const Piece *a, *b;
+            };
+            std::vector<Pair> pairs;
+            for (size_t i = 0; i < near.size(); ++i)
+                for (size_t j = i + 1; j < near.size(); ++j) {
+                    const Piece &a = *near[i], &b = *near[j];
+                    const float apart = std::fabs(a.mid(0) - b.mid(0)), x = 0.5f * (a.mid(0) + b.mid(0));
+                    if (apart < 0.08f || apart > 0.42f || std::fabs(x) < 0.2f || std::fabs(x) > 0.5f) continue;
+                    if (std::fabs(a.mid(1) - b.mid(1)) > 0.006f || std::fabs(a.mid(2) - b.mid(2)) > 0.006f) continue;
+                    if (std::fabs(a.size(0) - b.size(0)) > 0.008f || std::fabs(a.size(1) - b.size(1)) > 0.008f || std::fabs(a.size(2) - b.size(2)) > 0.008f) continue;
+                    if (std::abs(a.triangles - b.triangles) > a.triangles / 20) continue;
+                    pairs.push_back({{x, 0.5f * (a.mid(1) + b.mid(1)), 0.5f * (a.mid(2) + b.mid(2))}, a.triangles + b.triangles, &a, &b});
+                }
+            // The middle most pairs agree on.
+            const auto agree = [](const Pair& p, const Pair& q) {
+                return std::fabs(p.mid[0] - q.mid[0]) < 0.012f && std::fabs(p.mid[1] - q.mid[1]) < 0.08f && std::fabs(p.mid[2] - q.mid[2]) < 0.08f;
+            };
+            const Pair* best = nullptr;
+            int best_count = 0, best_triangles = 0;
+            for (const Pair& p : pairs) {
+                int count = 0, triangles = 0;
+                for (const Pair& q : pairs)
+                    if (agree(p, q)) ++count, triangles += q.triangles;
+                if (count > best_count || (count == best_count && triangles > best_triangles)) best = &p, best_count = count, best_triangles = triangles;
+            }
+            if (!best || best_count < 4 || best_triangles < 200) return false;
+            Piece box;
+            for (const Pair& q : pairs)
+                if (agree(*best, q))
+                    for (const Piece* p : {q.a, q.b})
+                        for (int k = 0; k < 3; ++k) box.lo[k] = std::min(box.lo[k], p->lo[k]), box.hi[k] = std::max(box.hi[k], p->hi[k]);
+            // A wheel is wide, not tall, and thin.
+            if (box.size(0) < 0.22f || box.size(0) > 0.5f || box.size(1) < 0.08f || box.size(1) > 0.4f || box.size(2) > 0.16f) return false;
+            const float more[3] = {0.04f, 0.05f, 0.035f};
+            for (int k = 0; k < 3; ++k) box.lo[k] -= more[k], box.hi[k] += more[k];
+            const auto inside = [&box](const Piece& p) {
+                for (int k = 0; k < 3; ++k)
+                    if (p.lo[k] < box.lo[k] || p.hi[k] > box.hi[k]) return false;
+                return true;
+            };
+            std::set<int> wheel;
+            Piece all;
+            for (const auto& [id, p] : pieces)
+                if (inside(p)) {
+                    wheel.insert(id), all.triangles += p.triangles;
+                    for (int k = 0; k < 3; ++k) all.lo[k] = std::min(all.lo[k], p.lo[k]), all.hi[k] = std::max(all.hi[k], p.hi[k]);
+                }
+            if (all.triangles < 200 || all.size(0) > 0.55f || std::fabs(all.mid(0) - best->mid[0]) > 0.03f) return false;
+            // The column's collar right behind the wheel (round, on its middle) says where the axle is, up and down.
+            float closest = 0.2f;
+            for (const auto& [id, p] : pieces) {
+                const float behind = all.mid(2) - p.mid(2);
+                if (wheel.count(id) || behind <= 0 || behind >= closest || std::fabs(p.mid(0) - all.mid(0)) > 0.01f) continue;
+                if (p.size(0) < 0.05f || p.size(0) > 0.13f || std::fabs(p.size(0) - p.size(1)) > 0.015f || p.mid(1) < all.lo[1] || p.mid(1) > all.hi[1]) continue;
+                closest = behind, w.axle = p.mid(1) - all.mid(1);
+            }
+            // Out of the body and its reflection passes.
+            scene::Model taken_all;
+            taken_all.name = body.name;
+            taken_all.textures = body.textures;
+            for (scene::Mesh& mesh : body.meshes) {
+                if (mesh.lod > 0) continue;
+                scene::Mesh taken;
+                taken.name = mesh.name, taken.lod = 0, taken.transform = mesh.transform;
+                std::vector<uint32_t> kept, moved(mesh.vertices.size(), UINT32_MAX);
+                std::vector<scene::Primitive> stay;
+                for (const scene::Primitive& prim : mesh.primitives) {
+                    scene::Primitive mine = prim, theirs = prim;
+                    mine.first_index = uint32_t(kept.size()), theirs.first_index = uint32_t(taken.indices.size());
+                    for (size_t t = prim.first_index; t + 2 < size_t(prim.first_index) + prim.index_count; t += 3) {
+                        const auto found = at.find(place(mesh.vertices[mesh.indices[t]].pos));
+                        if (found == at.end() || !wheel.count(root(found->second))) {
+                            kept.insert(kept.end(), mesh.indices.begin() + t, mesh.indices.begin() + t + 3);
+                            continue;
+                        }
+                        for (size_t c = 0; c < 3; ++c) {
+                            const uint32_t v = mesh.indices[t + c];
+                            if (moved[v] == UINT32_MAX) moved[v] = uint32_t(taken.vertices.size()), taken.vertices.push_back(mesh.vertices[v]);
+                            taken.indices.push_back(moved[v]);
+                        }
+                    }
+                    mine.index_count = uint32_t(kept.size()) - mine.first_index;
+                    theirs.index_count = uint32_t(taken.indices.size()) - theirs.first_index;
+                    if (mine.index_count) stay.push_back(mine);
+                    if (theirs.index_count) taken.primitives.push_back(theirs);
+                }
+                mesh.indices = std::move(kept);
+                mesh.primitives = std::move(stay);
+                if (!taken.primitives.empty()) taken_all.meshes.push_back(std::move(taken));
+            }
+            w.model = scene::extract(taken_all, [](const scene::Mesh&) { return true; }); // (only the pictures it draws with)
+            return true;
+        }
+
+        // The wheel's middle and column from its shape: the middle of its box, and the way its flat faces look (the mean of
+        // the triangles' normals near a first guess, taken again from where that lands). False when what was taken for the
+        // steering wheel is not the size of one.
+        bool place_steering(OwnSteering& w) {
+            float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+            std::vector<std::array<float, 4>> faces; // normal and area
+            for (const scene::Mesh& mesh : w.model.meshes) {
+                if (mesh.lod > 0) continue;
+                for (size_t t = 0; t + 2 < mesh.indices.size(); t += 3) {
+                    const float* p[3] = {mesh.vertices[mesh.indices[t]].pos, mesh.vertices[mesh.indices[t + 1]].pos, mesh.vertices[mesh.indices[t + 2]].pos};
+                    float e1[3], e2[3];
+                    for (int k = 0; k < 3; ++k) {
+                        for (int c = 0; c < 3; ++c) lo[k] = std::min(lo[k], p[c][k]), hi[k] = std::max(hi[k], p[c][k]);
+                        e1[k] = p[1][k] - p[0][k], e2[k] = p[2][k] - p[0][k];
+                    }
+                    const float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+                    const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    if (len > 0) faces.push_back({n[0] / len, n[1] / len, n[2] / len, 0.5f * len});
+                }
+            }
+            if (faces.empty()) return false;
+            const float size = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+            if (size < 0.18f || size > 0.65f) return false;
+            float n[3] = {0, 0.2f, 0.98f}; // back and a little up: towards the driver
+            for (int pass = 0; pass < 8; ++pass) {
+                double sum[3] = {};
+                for (const auto& f : faces) {
+                    const float along = f[0] * n[0] + f[1] * n[1] + f[2] * n[2];
+                    if (std::fabs(along) < 0.8f) continue;
+                    for (int k = 0; k < 3; ++k) sum[k] += double(along < 0 ? -f[size_t(k)] : f[size_t(k)]) * f[3];
+                }
+                const double len = std::sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+                if (!(len > 0)) break;
+                for (int k = 0; k < 3; ++k) n[k] = float(sum[k] / len);
+            }
+            // A shape that says otherwise takes 20 degrees.
+            if (!(n[2] > 0.7f && std::fabs(n[0]) < 0.25f && n[1] > -0.2f)) n[1] = 0.342f, n[2] = 0.940f;
+            n[0] = 0;
+            const float len = std::sqrt(n[1] * n[1] + n[2] * n[2]);
+            n[1] /= len, n[2] /= len;
+            w.pivot = {1, 0, 0, 0, 0, n[2], -n[1], 0, 0, n[1], n[2], 0, 0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]) + w.axle, 0.5f * (lo[2] + hi[2]), 1};
+            return true;
+        }
+
+        scene::Model own_body(const ModCarBody& b, const CarSpec& spec, const std::string& name, bool generate_lods, int spoiler, std::vector<SpeedPose>& poses,
+                              std::optional<OwnSteering>& steering) {
+        """)
+        sub(cv, "    if (spoiler != 0) go.layer = wing_body_layer(*b.glb);\n    scene::Model m = gt3r::load_glb(*b.glb, go, name + \"/own\");\n",
+            """    if (spoiler != 0) go.layer = wing_body_layer(*b.glb);
+            try {
+                gt3r::GlbOptions alone = go;
+                alone.steering = 2, alone.generate_lods = false;
+                steering.emplace();
+                steering->model = gt3r::load_glb(*b.glb, alone, name + "/steering");
+                go.steering = 1;
+            } catch (const FormatError&) {
+                steering.reset(); // (no part is named after it)
+            }
+            scene::Model m = gt3r::load_glb(*b.glb, go, name + "/own");
+        """)
+        sub(cv, "    const float down = 0.5f * (spec.ride_height[0] + spec.ride_height[1]) + b.lower;\n",
+            """    if (!steering && poses.empty()) { // (no part named after it: by its shape)
+                OwnSteering found;
+                if (wheel_by_shape(m, found)) steering = std::move(found);
+            }
+            const float down = 0.5f * (spec.ride_height[0] + spec.ride_height[1]) + b.lower;
+        """)
+        sub(cv, "#include <set>\n", "#include <set>\n#include <unordered_map>\n")
+        sub(cv, "    lower(m);\n    for (auto& pose : poses) lower(pose.model);\n",
+            """    lower(m);
+            for (auto& pose : poses) lower(pose.model);
+            if (steering) {
+                lower(steering->model);
+                if (!place_steering(*steering)) {
+                    LOG_WARN("Car %s: the part named after the steering wheel is not the size of one; it stays still", name.c_str());
+                    steering.reset();
+                    go.steering = 0;
+                    m = gt3r::load_glb(*b.glb, go, name + "/own");
+                    poses.clear();
+                    try {
+                        poses = speed_poses(*b.glb, go, m);
+                    } catch (const FormatError& e) {
+                        LOG_WARN("Car %s: %s; using the static body", name.c_str(), e.what());
+                    }
+                    lower(m);
+                    for (auto& pose : poses) lower(pose.model);
+                }
+            }
+        """)
+        sub(cv, "    std::vector<SpeedPose> poses;\n    if (mod && mod->glb) try {\n            own = own_body(*mod, spec, name, opt.generate_mod_lods, spoiler, poses);\n",
+            "    std::vector<SpeedPose> poses;\n    std::optional<OwnSteering> own_steering;\n    if (mod && mod->glb) try {\n            own = own_body(*mod, spec, name, opt.generate_mod_lods, spoiler, poses, own_steering);\n")
+        sub(cv, "            own_body_ = true;\n",
+            """            own_body_ = true;
+                    if (own_steering) {
+                        if (!moving_) moving_ = std::make_unique<Moving>();
+                        Moving::Part part;
+                        part.op = 0x06, part.cell = mdls::kSteeringWheelTurn;
+                        part.pivot = own_steering->pivot;
+                        part.pivot_inverse = inverse_affine(own_steering->pivot);
+                        moving_->parts.push_back(std::move(part));
+                        LOG_INFO("Car %s: its steering wheel turns", name.c_str());
+                    } else {
+                        LOG_INFO("Car %s: no steering wheel part in its model; %s", name.c_str(), gt3r::glb_part_names(*mod->glb).c_str());
+                    }
+        """)
+        sub(cv, "            for (Moving::Part& part : moving_->parts) {\n                scene::Model pm = body_levels(brake, -1, int(part.cell));\n",
+            """            for (Moving::Part& part : moving_->parts) {
+                        if (own) { // (a body of its own: its steering wheel, loaded above)
+                            if (own_steering) to_gpu(part.gpu[size_t(brake)], std::move(own_steering->model));
+                            continue;
+                        }
+                        scene::Model pm = body_levels(brake, -1, int(part.cell));
+        """)
+        sub(cv, "                    it.model_order = it.depth_prepass = true;\n                    items.push_back(it);\n                }\n",
+            "                    it.model_order = it.depth_prepass = !own_body_;\n                    items.push_back(it);\n                }\n")
+
+        # Every car's wheel follows its front wheels, also one without a driver figure (a figure's own angle goes over this).
+        rw = "src/gt4r/app/race_world.cpp"
+        sub(rw, "            // The driver's seat's steering wheel and lever (vf31: a car with a driver; the record as this step left it).\n",
+            """            in.steering_wheel = -4.5f * 0.5f * (cars[i].wheels[0].steer + cars[i].wheels[1].steer); // (as the driver's hands: 0.4 x 11.25)
+                    // The driver's seat's steering wheel and lever (vf31: a car with a driver; the record as this step left it).
+        """)
+        print("setir ikut belok terpasang")
+        STEER
+    - name: Pembalap badan lengkap pegang setir, gerak setir halus
+      script: |
+        python3 - <<'DRIVER'
+        def sub(f, old, new):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == 1, (f, old[:80], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        def after(f, mark, more): sub(f, mark, mark + more)
+        def before(f, mark, more): sub(f, mark, more + mark)
+
+        cv, ch = 'src/gt4r/race/car_visual.cpp', 'src/gt4r/race/car_visual.h'
+        dh, dc = 'src/gt4r/race/driver_figure.h', 'src/gt4r/race/driver_figure.cpp'
+        wc = 'src/gt4r/app/race_world.cpp'
+
+        # ---- The steering wheel turns smoothly (with a driver figure the game's own record already moves it smoothly).
+        after(ch, '        float steering_wheel = 0;\n', '        bool smooth_steer = false; // ours: ease the angle (no driver figure gives it)\n')
+        after(ch, '        u32 time_ms = 0;\n', '        float steer_smooth = 0;    // ours\n')
+        sub(cv, '    m.turns = moving_->still_turns;\n', '    m.turns = moving_->still_turns;\n    m.steer_smooth = 0; // ours\n')
+        sub(cv, 'm.turns = part_matrices(m.state, in);',
+            '{ // ours\n'
+            '        MotionInput eased = in;\n'
+            '        m.steer_smooth += (in.steering_wheel - m.steer_smooth) * (in.smooth_steer ? 1.0f - std::exp(-14.0f * std::max(seconds, 0.0f)) : 1.0f);\n'
+            '        eased.steering_wheel = m.steer_smooth;\n'
+            '        m.turns = part_matrices(m.state, eased);\n'
+            '    }')
+        sub(wc, '(as the driver\'s hands: 0.4 x 11.25)\n', '(as the driver\'s hands: 0.4 x 11.25)\n            in.smooth_steer = true; // ours\n')
+        sub(wc, '                    in.steering_wheel = -b.wheel_angle.host();\n',
+            '                    in.steering_wheel = -b.wheel_angle.host();\n                    in.smooth_steer = false; // ours: with the hands\n')
+
+        # ---- A mod car gets a whole driver (the disc's character/driver3) whose hands hold its steering wheel.
+        after(ch, '        ByteSpan driver_set;\n', '        ByteSpan full_driver_set; // ours: a mod car\'s whole driver figure\n')
+        after(ch, '    bool own_body_ = false; // a mod\'s body of its own (a glTF), not the model\'s\n',
+              '    std::optional<std::array<float, 7>> own_wheel_; // ours: that body\'s steering wheel: middle, column, radius\n')
+
+        sub(cv, '    float axle = 0; // the axle above the middle of its box\n',
+            '    float axle = 0; // the axle above the middle of its box\n    float radius = 0.16f; // ours\n')
+        sub(cv, '0.5f * (lo[2] + hi[2]), 1};\n', '0.5f * (lo[2] + hi[2]), 1};\n    w.radius = std::clamp(0.5f * (hi[0] - lo[0]), 0.12f, 0.25f); // ours\n')
+        after(cv, '                part.pivot_inverse = inverse_affine(own_steering->pivot);\n',
+              '                const auto& p = own_steering->pivot; // ours: where the hands go\n'
+              '                own_wheel_ = std::array<float, 7>{p[12], p[13], p[14], p[8], p[9], p[10], own_steering->radius};\n')
+
+        before(cv, 'void CarVisual::build_driver(ByteSpan file, const Options& opt, const std::string& name) {\n',
+        '''namespace {
+        // Ours: the donor car's cockpit moved so that its steering wheel is the mod body's own, the seat and pedals with it.
+        void fit_driver(posture::Cockpit& k, const std::array<float, 7>& w) {
+            using posture::V3;
+            using posture::f;
+            const float seat_x = k.seat.x.host();
+            if ((w[0] < -0.05f && seat_x > 0) || (w[0] > 0.05f && seat_x < 0)) posture::move_to_other_side(k);
+            const float dx = k.seat.x.host() - k.wheel.x.host(), dy = k.seat.y.host() - k.wheel.y.host(), dz = k.seat.z.host() - k.wheel.z.host();
+            const float apart = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const V3 wheel{f(w[0]), f(w[1]), f(w[2])};
+            if (!(apart > 0.3f && apart < 1.1f)) { // a donor without sound places: a sitting driver's, from the wheel
+                const float side = w[0] <= 0 ? 1.0f : -1.0f;
+                k.seat = k.wheel + V3{f(0), f(-0.33f), f(0.45f)};
+                k.pedal[0] = k.wheel + V3{f(-0.08f), f(-0.42f), f(-0.42f)};
+                k.pedal[1] = k.wheel + V3{f(0.08f), f(-0.42f), f(-0.42f)};
+                k.lever = k.place_6c = k.wheel + V3{f(side * 0.28f), f(-0.15f), f(0.08f)};
+            }
+            const V3 move = wheel - k.wheel;
+            for (V3* p : {&k.wheel, &k.pedal[0], &k.pedal[1], &k.seat, &k.lever, &k.place_6c, &k.place_third}) *p = *p + move;
+            k.column = V3{f(w[3]), f(w[4]), f(w[5])};
+            k.wheel_radius = f(w[6]);
+        }
+        } // namespace
+
+        ''')
+
+        sub(cv, '    const ByteSpan set = c.driver ? file.subspan(c.driver) : opt.driver_set;\n',
+            '    // Ours: the whole figure on a mod car (an own body only when its steering wheel is known).\n'
+            '    const bool full = !opt.full_driver_set.empty() && mdls::is_mdls(opt.full_driver_set) && (!own_body_ || own_wheel_);\n'
+            '    const ByteSpan set = full ? opt.full_driver_set : c.driver ? file.subspan(c.driver) : opt.driver_set;\n')
+        sub(cv, '        const posture::FigureClass cls = posture::figure_class(cockpit.kind);\n',
+            '        const posture::FigureClass cls = full ? posture::FigureClass::Whole : posture::figure_class(cockpit.kind);\n')
+        sub(cv, 'seat < (cockpit.co_driver ? 2 : 1); ++seat) cockpits_', 'seat < (cockpit.co_driver && !full ? 2 : 1); ++seat) cockpits_')
+        sub(cv, 'posture::seat_driver(cockpits_, *mb->driver_side);\n',
+            'posture::seat_driver(cockpits_, *mb->driver_side);\n'
+            '        if (full) { // ours: arms and legs, a plain car cockpit\n'
+            '            posture::Cockpit& k = cockpits_.front();\n'
+            '            k.kind = 1, k.style = 0, k.handlebars = false;\n'
+            '            if (own_wheel_) fit_driver(k, *own_wheel_);\n'
+            '        }\n')
+
+        # The head is left out when the camera sits in it (an inside view), so that the hands and the wheel show.
+        sub(dh, 'void add_items(std::vector<render::DrawItem>& items, const render::Mat4& body) const;',
+            'void add_items(std::vector<render::DrawItem>& items, const render::Mat4& body, bool head = true) const;')
+        sub(dc, 'void DriverFigure::add_items(std::vector<render::DrawItem>& items, const render::Mat4& body) const {',
+            'void DriverFigure::add_items(std::vector<render::DrawItem>& items, const render::Mat4& body, bool head) const {')
+        sub(dc, '        if (!models_.models_[i]) continue;\n        if (p.skinned && p.node < 0) {',
+            '        if (!models_.models_[i]) continue;\n        if (!head && p.node == posture::kCranium) continue; // ours\n        if (p.skinned && p.node < 0) {')
+        sub(wc, '        d.figure->add_items(out, d.visual->body_matrix(s));\n',
+            '        const render::Mat4 body = d.visual->body_matrix(s);\n'
+            '        const RVec to = (body * race::node_matrix(d.figure->skeleton()[race::posture::kCranium])).transform_point(RVec{}) - eye;\n'
+            '        d.figure->add_items(out, body, render::dot(to, to) > 0.5f * 0.5f);\n')
+
+        after(wc, '            o.driver = setup.drivers;\n',
+              '            if (setup.drivers && o.mod_body) { // ours: a mod car gets a whole driver\n'
+              '                auto [it, fresh] = character_files.try_emplace("character/driver3.mdl");\n'
+              '                if (fresh) it->second = app.vfs()->read("character/driver3.mdl");\n'
+              '                if (it->second) o.full_driver_set = *it->second;\n'
+              '            }\n')
+        print('pembalap pegang setir terpasang')
+        DRIVER
+    - name: Optimasi frame drop
+      script: |
+        python3 - <<'PERF'
+        def sub(f, old, new):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == 1, (f, old[:80], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        # ---- 1. The voices on their own queue: making a voice and starting a line can hold the game's thread for many frames.
+        mm = 'src/gt4r/app/spotter_ios.mm'
+        sub(mm, '#include <string>\n',
+            '#include <atomic>\n#include <string>\n\n'
+            '// Everything the voices do runs here, off the game\'s thread.\n'
+            'static dispatch_queue_t gt4r_voices() {\n'
+            '    static dispatch_queue_t queue = dispatch_queue_create("gt4r.voices", DISPATCH_QUEUE_SERIAL);\n'
+            '    return queue;\n'
+            '}\n'
+            'static std::atomic<int> engineer_waiting{0}, commentator_waiting{0};\n')
+        sub(mm, 'extern "C" bool gt4r_ios_engineer_busy() { return engineer.speaking; }\n',
+            'extern "C" bool gt4r_ios_engineer_busy() { return engineer_waiting > 0 || engineer.speaking; }\n')
+        sub(mm, 'extern "C" bool gt4r_ios_commentator_busy() { return commentator.speaking; }\n',
+            'extern "C" bool gt4r_ios_commentator_busy() { return commentator_waiting > 0 || commentator.speaking; }\n')
+        sub(mm, 'extern "C" void gt4r_ios_say(const char* words) {\n', 'static void gt4r_say_now(const char* words) {\n')
+        sub(mm, 'extern "C" void gt4r_ios_commentate(const char* words) {\n', 'static void gt4r_commentate_now(const char* words) {\n')
+        t = open(mm, encoding='utf-8').read()
+        t += '''
+        extern "C" void gt4r_ios_say(const char* words) {
+            if (!words) return;
+            const std::string copy = words;
+            ++engineer_waiting;
+            dispatch_async(gt4r_voices(), ^{
+                gt4r_say_now(copy.c_str());
+                --engineer_waiting;
+            });
+        }
+
+        extern "C" void gt4r_ios_commentate(const char* words) {
+            if (!words) return;
+            const std::string copy = words;
+            ++commentator_waiting;
+            dispatch_async(gt4r_voices(), ^{
+                gt4r_commentate_now(copy.c_str());
+                --commentator_waiting;
+            });
+        }
+        '''
+        open(mm, 'w', encoding='utf-8').write(t)
+
+        # ---- 2. The cars' reflection picture (the course drawn six ways around the car) every other frame.
+        sub('src/gt4r/app/race_world.cpp', '    if (lens_ && lens_->keep_env && v.env_ready) {\n',
+            '    if (v.env_ready && (lens_ ? lens_->keep_env : (v.frame & 1) != 0)) { // ours: every other frame\n')
+
+        # ---- 3. Every frame drop goes into gt4r.log with where its time went (was: only past a quarter second).
+        sub('engine/gt3r/src/base/hitch.h', "constexpr u64 kSlowNs = 250'000'000;", "constexpr u64 kSlowNs = 60'000'000; // ours")
+        print('optimasi frame drop terpasang')
+        PERF
+    - name: LAMP mematikan lensa lampu juga, posisi tombol tersimpan
+      script: |
+        python3 - <<'LAMP2'
+        def sub(path, old, new, count=1):
+            s = open(path, encoding='utf-8').read()
+            n = s.count(old)
+            assert n == count, (path, old, n)
+            open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+
+
+        # 1. Posisi tombol LAMP ikut disimpan ke config.ini (daftar kunci ketimpa oleh langkah kamera).
+        sub('engine/gt3r/src/input/touch_controls.cpp', '"drive.aim"};', '"drive.aim",   "drive.lights"};')
+
+        # 2. Lensa lampu depan mobil mod: glow-nya dulu permanen, sekarang ikut saklar lampu.
+        sub('engine/gt3r/src/scene/model.h', '    bool specular_local = false;\n};',
+            '    bool specular_local = false;\n    bool headlamp = false; // ours: emission is scaled by DrawItem::head\n};')
+
+        h = 'engine/gt3r/src/render/view3d.h'
+        s = open(h, encoding='utf-8').read()
+        a = s.index('    float lamp = 0;\n', s.index('GT3 car lamp factor (0..1)'))
+        b = s.index('\n};\n', a)
+        s = s[:b] + '\n    float head = 1.0f; // ours: 0 = head lamp lenses unlit (Material::headlamp)' + s[b:]
+        open(h, 'w', encoding='utf-8').write(s)
+
+        sub('engine/gt3r/src/render/view3d.cpp', 'mt.emission[i] + mt.lamp_emission[i] * v.item->lamp;',
+            'mt.emission[i] * (mt.headlamp ? v.item->head : 1.0f) + mt.lamp_emission[i] * v.item->lamp;', 2)
+        for k in range(3):
+            sub('engine/gt3r/src/render/cinema_pass.cpp', f'm.emission[{k}] + m.lamp_emission[{k}] * item.lamp',
+                f'm.emission[{k}] * (m.headlamp ? item.head : 1.0f) + m.lamp_emission[{k}] * item.lamp')
+        sub('engine/gt3r/src/formats/model/gltf.cpp', '        p.material.shininess = look.shininess;\n',
+            '        p.material.shininess = look.shininess;\n        p.material.headlamp = role == Role::Lamp; // ours: LAMP button\n')
+        sub('engine/gt3r/src/race/race_scene.cpp', '!same(s.lamp_emission, t.lamp_emission) ||',
+            '!same(s.lamp_emission, t.lamp_emission) || s.headlamp != t.headlamp ||')
+
+        # 3. CarVisual: keadaan "lampu dimatikan paksa", plus bodi gelap untuk mobil bawaan di trek malam.
+        vh = 'src/gt4r/race/car_visual.h'
+        sub(vh, 'int lamp_level() const { return lamp_level_ || lamps_lit_ ? 1 : 0; }',
+            'int lamp_level() const { return !lamps_dark_ && (lamp_level_ || lamps_lit_) ? 1 : 0; }\n'
+            '    void darken_lamps(bool dark) { lamps_dark_ = dark; } // ours: LAMP button off, also on a night course')
+        sub(vh, '    bool lamps_lit_ = false;\n',
+            '    bool lamps_lit_ = false;\n    bool lamps_dark_ = false, lamp_switch_ = false;\n'
+            '    std::array<std::unique_ptr<render::GpuModel>, 2> dark_body_; // body_ with the lights off (a night course)\n')
+        sub(vh, 'const auto& b = lamps_lit_ && night_body_[0] ? night_body_ : body_;',
+            'const auto& b = lamps_dark_ && dark_body_[0] ? dark_body_ : !lamps_dark_ && lamps_lit_ && night_body_[0] ? night_body_ : body_;')
+
+        vc = 'src/gt4r/race/car_visual.cpp'
+        sub(vc, '    lamp_level_ = opt.lamp_level;\n', '    lamp_level_ = opt.lamp_level;\n    lamp_switch_ = opt.night_body;\n')
+        sub(vc, '            if (!lit.meshes.empty()) to_gpu(night_body_[size_t(brake)], std::move(lit));\n        }\n',
+            '''            if (!lit.meshes.empty()) to_gpu(night_body_[size_t(brake)], std::move(lit));
+                }
+                if (opt.night_body && opt.lamp_level && !own_body_ && !moving_) { // ours
+                    const std::pair<std::string, float> hosts[] = {{"brake", brake ? 1.0f : 0.0f}, {"taillamp", brake ? 1.0f : 0.0f}, {"timezone", 0.0f}};
+                    const auto lit_registers = still_registers[size_t(brake)];
+                    still_registers[size_t(brake)] = mdls::still_registers(script, hosts);
+                    lamps_off_build = true;
+                    scene::Model dark = body_levels(brake, -1, turned);
+                    lamps_off_build = false;
+                    still_registers[size_t(brake)] = lit_registers;
+                    if (mod && mod->fit) gt3r::fit_body(dark, *mod->fit);
+                    if (!dark.meshes.empty()) to_gpu(dark_body_[size_t(brake)], std::move(dark));
+                }
+        ''')
+        sub(vc, '    const auto body_levels = [&](', '    bool lamps_off_build = false; // ours\n    const auto body_levels = [&](')
+        sub(vc, 'body_scene(brake != 0, night ? 1 : opt.lamp_level, spoiler)',
+            'body_scene(brake != 0, lamps_off_build ? 0 : night ? 1 : opt.lamp_level, spoiler)')
+        # lensa mobil mod mengikuti keadaan lampu di semua gambar (utama, spion, pantulan, ghost)
+        sub(vc, '                                          const LodView* view, bool wheels, const Motion* motion) const {\n    const Mat4 body = body_matrix(s);\n',
+            '                                          const LodView* view, bool wheels, const Motion* motion) const {\n    const size_t first_item = items.size(); // ours\n    const Mat4 body = body_matrix(s);\n')
+        sub(vc, '    return {body_first, body_end, own_body_, csm_body_ && csm_body_->valid() ? csm_body_.get() : nullptr};',
+            '    if (lamp_switch_ && lamp_level() == 0)\n'
+            '        for (size_t k = first_item; k < items.size(); ++k) items[k].head = 0;\n'
+            '    return {body_first, body_end, own_body_, csm_body_ && csm_body_->valid() ? csm_body_.get() : nullptr};')
+        # cahaya lampu depan di aspal (trek malam) ikut mati
+        sub(vc, 'if (shadow_[2] && !skip_headlamp_pool)', 'if (shadow_[2] && !skip_headlamp_pool && !lamps_dark_)')
+
+        # 4. Balapan: mobil pemain punya model sendiri (lawan yang sama tidak ikut mati), saklar diterapkan tiap frame.
+        rw = 'src/gt4r/app/race_world.cpp'
+        sub(rw, '(mod_body ? "#" + mod_body->key() : std::string()) +', '(mod_body ? "#" + mod_body->key() : std::string()) + (index == 0 ? "#player" : "") +')
+        sub(rw, '    if (tod_.moving() || lap_tod_ || lamps_override_ >= 0) {\n',
+            '    if (!car_visuals_.empty()) car_visuals_[0]->darken_lamps(lamps_override_ == 0); // ours\n'
+            '    if (tod_.moving() || lap_tod_ || lamps_override_ >= 0) {\n')
+        print('LAMP: lensa ikut mati, posisi tombol tersimpan')
+        LAMP2
+    - name: Tangan pembalap menggenggam setir
+      script: |
+        python3 - <<'GRIP'
+        def sub(f, old, new, count=1):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == count, (f, old[:90], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        R = 'src/gt4r/race/'
+        cv, dh, dc = R + 'car_visual.cpp', R + 'driver_figure.h', R + 'driver_figure.cpp'
+
+        # ---- Setir balap: kedua tangan tetap di grip (tidak gantian muter), tidak meraih tuas gigi.
+        sub(R + 'driver_posture.h', '    bool no_heave = false;       // vtable slot 47\n',
+            '    bool no_heave = false;       // vtable slot 47\n    bool paddles = false;        // ours: gears by paddles, the hands stay on the wheel\n')
+        sub(R + 'driver_posture.cpp', '    } else if (c.wheel.x < c.lever.x) {\n        p.shift_hand = 2;',
+            '    } else if (c.paddles) { // ours\n        p.shift_hand = 0;\n    } else if (c.wheel.x < c.lever.x) {\n        p.shift_hand = 2;')
+        sub(R + 'driver_state.cpp', 'const bool lever_side = c.kind != 0 &&', 'const bool lever_side = !c.paddles && c.kind != 0 &&')
+
+        # ---- Jari ditekuk memeluk grip.
+        sub(R.replace('race/', 'formats/model/') + 'mdls_skin.h', '    size_t skinned() const { return skinned_.size(); }\n',
+            '''    size_t skinned() const { return skinned_.size(); }
+            // Ours: the bind vertices that mostly follow `bone`, moved by `f(position, normal)`.
+            template <class Fn> size_t reshape(u32 bone, Fn f) {
+                size_t count = 0;
+                for (Skinned& k : skinned_) {
+                    float w = 0;
+                    for (int b = 0; b < 4; ++b)
+                        if (k.bones[size_t(b)] == bone) w += k.w[b];
+                    if (w <= 0.5f) continue;
+                    float at[3] = {k.p[0], k.p[1], k.p[2]};
+                    f(at, k.bind_normal);
+                    f(k.p, k.n);
+                    ++count;
+                }
+                return count;
+            }
+        ''')
+        sub(dh, 'DriverModels(render::GpuContext& ctx, ByteSpan set, const std::string& name, bool frame_alpha, Keep* keep = nullptr);',
+            'DriverModels(render::GpuContext& ctx, ByteSpan set, const std::string& name, bool frame_alpha, Keep* keep = nullptr,\n'
+            '                 const std::array<float, 2>* curl = nullptr); // ours: the palms\' sides, to curl the fingers')
+        sub(dh, '#include <memory>\n', '#include <array>\n#include <memory>\n')
+        s = open(dh, encoding='utf-8').read()
+        at = s.index('class DriverModels')
+        s = s[:at] + ('// Ours: which side of each hand (left, right) is its palm, from the figure holding `cockpit`\'s wheel at 9 and 3.\n'
+                      'std::array<float, 2> grip_palm_signs(ByteSpan set, const posture::Cockpit& cockpit);\n\n') + s[at:]
+        open(dh, 'w', encoding='utf-8').write(s)
+
+        sub(dc, '#include <cstring>\n', '#include <algorithm>\n#include <cmath>\n#include <cstring>\n')
+        sub(dc, 'DriverModels::DriverModels(render::GpuContext& ctx, ByteSpan set, const std::string& name, bool frame_alpha, Keep* keep)\n',
+            '''namespace {
+
+        // Ours: a hand's frame in its bone: along the fingers, and across the palm (the bone's z is the knuckles' line).
+        struct HandFrame {
+            render::Vec3 along{}, palm{};
+            float len = 0;
+        };
+        HandFrame hand_frame(const posture::Bone& b) {
+            HandFrame h;
+            const render::Vec3 v{b.vec.x.host(), b.vec.y.host(), b.vec.z.host()};
+            h.len = render::length(v);
+            if (!(h.len > 1e-4f)) return h;
+            h.along = v * (1.0f / h.len);
+            render::Vec3 across = render::Vec3{0, 0, 1} - h.along * h.along.z;
+            if (!(render::length(across) > 1e-3f)) return HandFrame{};
+            across = across * (1.0f / render::length(across));
+            h.palm = render::cross(h.along, across);
+            h.palm = h.palm * (1.0f / render::length(h.palm));
+            return h;
+        }
+
+        // The fingers, past the knuckles, bent round towards the palm (in the hand bone's frame).
+        void curl_fingers(const HandFrame& h, float side, float* p, float* n) {
+            const render::Vec3 d = h.along, palm = h.palm * side;
+            const float knuckle = 0.56f * h.len, turn = 2.2f, radius = 0.44f * h.len / turn;
+            render::Vec3 at{p[0], p[1], p[2]}, normal{n[0], n[1], n[2]};
+            const float a = render::dot(at, d);
+            if (!(a > knuckle) || !(radius > 0)) return;
+            const float up = render::dot(at, palm);
+            const float phi = std::min((a - knuckle) / radius, turn), rest = (a - knuckle) - phi * radius;
+            const float c = std::cos(phi), s = std::sin(phi);
+            const float a1 = knuckle + (radius - up) * s + rest * c, up1 = radius - (radius - up) * c + rest * s;
+            at = at + d * (a1 - a) + palm * (up1 - up);
+            const float nd = render::dot(normal, d), nn = render::dot(normal, palm);
+            normal = normal + d * (nd * c - nn * s - nd) + palm * (nd * s + nn * c - nn);
+            p[0] = at.x, p[1] = at.y, p[2] = at.z;
+            n[0] = normal.x, n[1] = normal.y, n[2] = normal.z;
+        }
+
+        } // namespace
+
+        std::array<float, 2> grip_palm_signs(ByteSpan set, const posture::Cockpit& cockpit) {
+            posture::Skeleton s = driver_skeleton(set);
+            posture::PostureInput in = posture::still_posture(cockpit);
+            in.controls.grip_from[0] = in.controls.grip_to[0] = posture::f(-1.57079625f);
+            in.controls.grip_from[1] = in.controls.grip_to[1] = posture::f(1.57079625f);
+            posture::Controls c = in.controls;
+            posture::solve(c, s, in.places, in.has_gaze ? &in.gaze : nullptr);
+            const int nodes[2] = {posture::kLHand, posture::kRHand};
+            render::Vec3 tip[2], facing[2];
+            for (int k = 0; k < 2; ++k) {
+                const HandFrame h = hand_frame(s[nodes[k]]);
+                const render::Mat4 m = node_matrix(s[nodes[k]]);
+                tip[k] = m.transform_point(h.along * h.len);
+                facing[k] = m.transform_point(h.palm) - m.transform_point(render::Vec3{});
+            }
+            const render::Vec3 middle = (tip[0] + tip[1]) * 0.5f;
+            std::array<float, 2> sides{1, 1};
+            for (int k = 0; k < 2; ++k) {
+                // The palms face each other across the wheel; else (fingers across it) away from the driver.
+                const render::Vec3 inwards = middle - tip[k];
+                float toward = render::dot(facing[k], inwards);
+                if (std::fabs(toward) < 0.25f * render::length(inwards)) toward = render::dot(facing[k], render::Vec3{0, 0, -1});
+                sides[size_t(k)] = toward >= 0 ? 1.0f : -1.0f;
+            }
+            return sides;
+        }
+
+        DriverModels::DriverModels(render::GpuContext& ctx, ByteSpan set, const std::string& name, bool frame_alpha, Keep* keep,
+                                   const std::array<float, 2>* curl)
+        ''')
+        sub(dc, '''        if (parts_[i].skinned) {
+                    stored_[i] = m;
+                    if (parts_[i].node < 0 && !skin_.empty()) bound_[i] = mdls::BoundSkin(m.meshes, skin_);
+                }
+        ''', '''        const int hands[2] = {posture::kLHand, posture::kRHand};
+                if (curl && !parts_[i].skinned) // ours: a hand of its own part, in its bone's frame
+                    for (int k = 0; k < 2; ++k)
+                        if (parts_[i].node == hands[k]) {
+                            const HandFrame h = hand_frame(skeleton_[hands[k]]);
+                            for (gt3r::scene::Mesh& mesh : m.meshes)
+                                for (gt3r::scene::Vertex& v : mesh.vertices) curl_fingers(h, (*curl)[size_t(k)], v.pos, v.normal);
+                        }
+                if (parts_[i].skinned) {
+                    stored_[i] = m;
+                    if (parts_[i].node < 0 && !skin_.empty()) bound_[i] = mdls::BoundSkin(m.meshes, skin_);
+                }
+                if (curl && parts_[i].skinned && parts_[i].node < 0) // ours: the hands within the skinned figure
+                    for (const mdls::Bone& b : bones_)
+                        for (int k = 0; k < 2; ++k) {
+                            if (b.name != posture::kNodeNames[hands[k]]) continue;
+                            const HandFrame h = hand_frame(skeleton_[hands[k]]);
+                            const render::Mat4& ib = b.inverse_bind;
+                            bound_[i].reshape(b.index, [&](float* p, float* n) {
+                                const render::Vec3 at{p[0], p[1], p[2]};
+                                const render::Vec3 local = ib.transform_point(at);
+                                const render::Vec3 turned = ib.transform_point({n[0], n[1], n[2]}) - ib.transform_point({});
+                                float lp[3] = {local.x, local.y, local.z}, ln[3] = {turned.x, turned.y, turned.z};
+                                curl_fingers(h, (*curl)[size_t(k)], lp, ln);
+                                const float dp[3] = {lp[0] - local.x, lp[1] - local.y, lp[2] - local.z};
+                                const float dn[3] = {ln[0] - turned.x, ln[1] - turned.y, ln[2] - turned.z};
+                                for (int r = 0; r < 3; ++r) // (a rigid bind: its turn's inverse is its transpose)
+                                    for (int j = 0; j < 3; ++j) p[r] += ib.at(j, r) * dp[j], n[r] += ib.at(j, r) * dn[j];
+                            });
+                        }
+        ''')
+
+        # ---- Semua mobil mod dapat pembalap, juga yang modelnya tanpa setir.
+        sub(cv, 'void fit_driver(posture::Cockpit& k, const std::array<float, 7>& w) {',
+            'void fit_driver(posture::Cockpit& k, const std::array<float, 7>& w, float reach) {')
+        sub(cv, '    const V3 wheel{f(w[0]), f(w[1]), f(w[2])};\n',
+            '    const V3 wheel{f(w[0]), f(w[1] + 0.045f), f(w[2] - reach)}; // (the knuckles on the grips, the fingers round them)\n')
+        sub(cv, '    k.wheel_radius = f(w[6]);\n', '    k.wheel_radius = f(w[6] - 0.045f + reach * 0.4545f);\n')
+        sub(cv, "    // Ours: the whole figure on a mod car (an own body only when its steering wheel is known).\n"
+                "    const bool full = !opt.full_driver_set.empty() && mdls::is_mdls(opt.full_driver_set) && (!own_body_ || own_wheel_);\n",
+            "    // Ours: the whole figure on every mod car (without a steering wheel in its body: at the donor car's places).\n"
+            "    const bool full = !opt.full_driver_set.empty() && mdls::is_mdls(opt.full_driver_set);\n")
+        sub(cv, '            if (own_wheel_) fit_driver(k, *own_wheel_);\n        }\n',
+            '''            k.lever_kind = 1, k.paddles = true; // a racing wheel: both hands stay on its grips, a quarter turn each way
+                    const float reach = 0.44f * driver_skeleton(set)[posture::kLHand].len.host();
+                    if (own_wheel_) {
+                        fit_driver(k, *own_wheel_, reach);
+                    } else {
+                        const ModCarBody* const mb = opt.mod_body.get();
+                        if (const gt3r::BodyFit* const pf = mb ? (mb->fit ? &*mb->fit : (mb->donor_fit ? &*mb->donor_fit : nullptr)) : nullptr)
+                            for (posture::V3* v : {&k.wheel, &k.pedal[0], &k.pedal[1], &k.seat, &k.lever, &k.place_6c, &k.place_third}) {
+                                const render::Vec3 to = fit_point(*pf, {v->x.host(), v->y.host(), v->z.host()});
+                                *v = {posture::f(to.x), posture::f(to.y), posture::f(to.z)};
+                            }
+                        for (posture::V3* v : {&k.wheel, &k.pedal[0], &k.pedal[1], &k.seat, &k.lever, &k.place_6c, &k.place_third})
+                            v->z = v->z - posture::f(reach); // (the driver that far forward: the arms as before)
+                        k.wheel_radius = k.wheel_radius + posture::f(reach * 0.4545f);
+                    }
+                }
+                std::array<float, 2> palms{};
+                if (full) palms = grip_palm_signs(set, cockpits_.front());
+        ''')
+        sub(cv, 'std::make_unique<DriverModels>(*ctx_, set, name, opt.frame_alpha, t_unuploaded ? &unuploaded_ : nullptr);',
+            'std::make_unique<DriverModels>(*ctx_, set, name, opt.frame_alpha, t_unuploaded ? &unuploaded_ : nullptr, full ? &palms : nullptr);')
+        print('tangan menggenggam setir, pembalap di semua mobil mod')
+        GRIP
+    - name: Tombol lampu jauh (tahan) dan ikon lampu
+      script: |
+        python3 - <<'HIGH'
+        def sub(f, old, new, count=1):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == count, (f, old[:90], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        E = 'engine/gt3r/src/'
+        tc, th, ov = E + 'input/touch_controls.cpp', E + 'input/touch_controls.h', E + 'app/screen_touch_overlay.cpp'
+        sr, rw, rh = 'src/gt4r/app/screen_race.cpp', 'src/gt4r/app/race_world.cpp', 'src/gt4r/app/race_world.h'
+
+        # ---- Tombol lampu jauh: ditahan, abu-abu selama lampu biasa mati.
+        sub(th, 'Ghost, Line, Lights, Aim, AimFollow\n', 'Ghost, Line, Lights, Aim, AimFollow, HighBeam\n')
+        sub(th, '    bool ghost_off = false, line_off = false, lights_off = false;\n',
+            '    bool ghost_off = false, line_off = false, lights_off = false;\n'
+            '    bool high = false, high_off = false; // ours: the high beam button (held)\n')
+        sub(tc, '"drive.lights"};', '"drive.lights", "drive.high"};')
+        sub(tc, '        if (switches_.lights) add_switch(TouchAction::Lights, "drive.lights", switches_.lights_off);\n',
+            '''        const float lamp_y = sw_y; // ours: the high beam beside the lamp button
+                if (switches_.lights) add_switch(TouchAction::Lights, "drive.lights", switches_.lights_off);
+                if (switches_.high) {
+                    Widget w = button(mL + br + below, lamp_y, br, PadButton::Start, "");
+                    w.kind = Widget::Kind::Action;
+                    w.action = TouchAction::HighBeam;
+                    w.off = switches_.high_off;
+                    add(w, "drive.high");
+                }
+        ''')
+        sub(tc, 'w.action == TouchAction::Line || w.action == TouchAction::Lights) && b.y',
+            'w.action == TouchAction::Line || w.action == TouchAction::Lights || w.action == TouchAction::HighBeam) && b.y')
+
+        # ---- Ikon lampu dekat (hijau, garis miring) dan lampu jauh (biru, garis lurus).
+        sub(ov, '    // A bend\'s two edges and the dashed line through it.\n',
+            '''    // Ours: the dashboard's headlamp sign, a D with three rays: level for the high beam, falling for the dipped.
+            void headlamp(SDL_FColor col, bool high) {
+                curve({{3, -20}, {3, -7}, {3, 7}, {3, 20}}, 5, col);
+                curve({{2, -19}, {20, -20}, {30, -11}, {30, 0}}, 5, col);
+                curve({{30, 0}, {30, 11}, {20, 20}, {2, 19}}, 5, col);
+                for (int i = -1; i <= 1; ++i) {
+                    const float at = 13.0f * float(i), fall = high ? 0.0f : 4.5f;
+                    const SDL_FPoint a{-7, at - fall}, b{-29, at + fall};
+                    curve({a, {a.x + (b.x - a.x) / 3, a.y + (b.y - a.y) / 3}, {a.x + (b.x - a.x) * 2 / 3, a.y + (b.y - a.y) * 2 / 3}, b}, 5, col);
+                }
+            }
+            // A bend's two edges and the dashed line through it.
+        ''')
+        sub(ov, 'w.action == TouchAction::Line || w.action == TouchAction::Lights) { // ours: gray while it is hidden',
+            'w.action == TouchAction::Line || w.action == TouchAction::Lights || w.action == TouchAction::HighBeam) { // ours: gray while it is hidden')
+        sub(ov, 'const bool gray = w.off && !w.active;', 'const bool gray = w.off && (!w.active || w.action == TouchAction::HighBeam);')
+        sub(ov, '                else label(ui, w.x, w.y, "LAMP", c);\n',
+            '''                else {
+                            const bool high = w.action == TouchAction::HighBeam;
+                            Color lamp = c;
+                            if (!gray) lamp = high ? (w.active ? Color{170, 210, 255, fg.a} : Color{60, 150, 255, fg.a}) : Color{60, 215, 100, fg.a};
+                            s.headlamp({lamp.r / 255.0f, lamp.g / 255.0f, lamp.b / 255.0f, lamp.a / 255.0f}, high);
+                        }
+        ''')
+
+        # ---- Balapan: tombol muncul, dan ditahan = lampu jauh menyala.
+        sub(sr, '.lights_off = !race_->world().player_lamps_on()}', '.lights_off = !race_->world().player_lamps_on(), .high = true, .high_off = !race_->world().player_lamps_on()}')
+        sub(sr, '        lamp_btn_ = lamp_btn;\n',
+            '        lamp_btn_ = lamp_btn;\n'
+            '        race_->world().set_player_high_beam(mine && !paused_ && !quick_ && app.touch_action(gt3r::TouchAction::HighBeam)); // ours: held\n')
+        sub('src/gt4r/app/screen_touch_editor.cpp', '.lights = true})', '.lights = true, .high = true})')
+        sub('src/gt4r/app/screen_touch_editor.cpp', '{"drive.lights", "Headlights"},', '{"drive.lights", "Headlights"},\n    {"drive.high", "High beam"},')
+
+        # ---- Sorot lampu jauh: sorot kedua yang sedikit mendongak, jangkauan lebih jauh. Hanya kalau lampu biasa nyala.
+        sub(rh, '    void toggle_player_lamps() { lamps_override_ = player_lamps_on() ? 0 : 1; }\n',
+            '    void toggle_player_lamps() { lamps_override_ = player_lamps_on() ? 0 : 1; }\n'
+            '    void set_player_high_beam(bool held) { high_beam_ = held; }\n')
+        sub(rh, '    int lamps_override_ = -1;', '    bool high_beam_ = false; // ours: the high beam button held\n    int lamps_override_ = -1;')
+        sub(rh, 'head_beams(std::span<const race::CarState> cars, const gt3r::render::Vec3& eye, float strength) const;',
+            'head_beams(std::span<const race::CarState> cars, const gt3r::render::Vec3& eye, float strength, bool high, bool player_only) const;')
+
+        sub(rw, '''    if ((tod_.active() && look.lamps > 0) || lamps_override_ == 1)
+                o.beams = head_beams(cars, pose.eye, lamps_override_ == 1 ? 1.0f : look.lamps);
+        ''', '''    const bool high = high_beam_ && player_lamps_on() && !cars_hidden_; // ours
+            const bool all_beams = (tod_.active() && look.lamps > 0) || lamps_override_ == 1;
+            if (all_beams || high)
+                o.beams = head_beams(cars, pose.eye, lamps_override_ == 1 ? 1.0f : look.lamps, high, !all_beams);
+            if (high) { // ours: farther and a little brighter, on the scenery too (a night course's own items take no beams)
+                o.beam_range = 46.0f;
+                for (float& c : o.beam_rgb) c *= 1.15f;
+                for (render::DrawItem& it : m.items)
+                    if (!it.background) it.beams = true;
+            }
+        ''')
+        sub(rw, 'std::vector<render::DrawOptions::Beam> RaceWorld::head_beams(std::span<const race::CarState> cars, const RVec& eye, float strength) const {',
+            'std::vector<render::DrawOptions::Beam> RaceWorld::head_beams(std::span<const race::CarState> cars, const RVec& eye, float strength,\n'
+            '                                                             bool high, bool player_only) const {')
+        sub(rw, "        if (car_visuals_[i]->lamp_level() == 0) continue; // ours: no beam from unlit lamps\n",
+            "        if (player_only && i != 0) break; // ours\n"
+            "        if (car_visuals_[i]->lamp_level() == 0) continue; // ours: no beam from unlit lamps\n")
+        sub(rw, '        all.emplace_back(render::dot(d, d), b);\n    }\n',
+            '''        all.emplace_back(render::dot(d, d), b);
+                if (high && i == 0) { // ours: the high beam, its cut-off raised; first in the list, so it is always kept
+                    render::DrawOptions::Beam far = b;
+                    far.fwd = render::normalize(b.fwd + b.up * 0.09f);
+                    far.up = render::normalize(b.up - b.fwd * 0.09f);
+                    far.strength = 1.0f;
+                    all.emplace_back(-1.0f, far);
+                }
+            }
+        ''')
+        print('tombol lampu jauh dan ikon lampu terpasang')
+        HIGH
+    - name: Tangan menempel di setir dan ikut putarannya
+      script: |
+        python3 - <<'HOLD'
+        def sub(f, old, new, count=1):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == count, (f, old[:90], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        R = 'src/gt4r/race/'
+        cv, ch, dh, dc = R + 'car_visual.cpp', R + 'car_visual.h', R + 'driver_figure.h', R + 'driver_figure.cpp'
+
+        # ---- Putaran setir kembali seperti semula (480 derajat), tangan tetap tidak ganti grip.
+        sub(R + 'driver_state.cpp', 'if (yoke) most = min(f(1.57079625f), most), least = max(f(-1.57079625f), least);',
+            'if (yoke && !c.paddles) most = min(f(1.57079625f), most), least = max(f(-1.57079625f), least);')
+
+        # ---- Tangan ditempelkan ke setir yang kelihatan: ikut titik grip dan sudut putar setir itu, lengan menyusul.
+        sub(dh, '#include <memory>\n', '#include <memory>\n#include <optional>\n')
+        sub(dh, 'class DriverModels {',
+            '''// Ours: a mod body's own steering wheel, for the hands to be on it (body frame).
+        struct WheelGrip {
+            render::Vec3 pivot, column;  // its axle: a point, and the way to the driver
+            float radius = 0.16f, axle = 0; // half its width; the axle above the middle of its box
+            std::array<float, 2> sides{1, 1}; // the palms' sides (grip_palm_signs)
+        };
+
+        class DriverModels {''')
+        sub(dh, '    friend class DriverFigure;\n', '    friend class DriverFigure;\npublic:\n    std::optional<WheelGrip> grip; // ours\nprivate:\n')
+        sub(dh, 'void pose(const posture::PostureInput& in);', 'void pose(const posture::PostureInput& in, const float* wheel_turn = nullptr); // (ours: the wheel\'s turn, radians)')
+
+        sub(dc, '} // namespace\n\nstd::array<float, 2> grip_palm_signs', '''// Ours: both hands on the wheel's grips at 9 and 3 as it stands turned, each arm reaching its hand.
+        void hold_wheel(posture::Skeleton& s, const WheelGrip& g, float turn) {
+            using posture::V3;
+            using render::Vec3;
+            const auto v3 = [](const Vec3& a) { return V3{posture::f(a.x), posture::f(a.y), posture::f(a.z)}; };
+            const auto flt = [](const V3& a) { return Vec3{a.x.host(), a.y.host(), a.z.host()}; };
+            const auto unit = [](const Vec3& a) {
+                const float l = render::length(a);
+                return l > 1e-6f ? a * (1.0f / l) : Vec3{0, 0, 1};
+            };
+            const int upper[2] = {posture::kLUpperArm, posture::kRUpperArm}, fore[2] = {posture::kLForearm, posture::kRForearm},
+                      hand[2] = {posture::kLHand, posture::kRHand};
+            // The wheel's plane: x across, up, and the column towards the driver; turned about the column (as the mesh turns).
+            const Vec3 c = unit(g.column), x{1, 0, 0}, up = unit(render::cross(c, x));
+            const float co = std::cos(turn), si = std::sin(turn);
+            const Vec3 xr = x * co + up * si, ur = up * co - x * si;
+            const float wide = g.radius - 0.022f; // to the middle of a grip
+            const Vec3 middle = g.pivot + ur * (-g.axle * up.y) + c * (-g.axle * c.y);
+
+            // A seat too far back for the arms: the whole figure that far forward (straight wheel's reach).
+            float excess = 0;
+            for (int k = 0; k < 2; ++k) {
+                const Vec3 rest = g.pivot + up * (-g.axle * up.y) + c * (-g.axle * c.y) + x * (k ? wide : -wide);
+                const float len = s[hand[k]].len.host();
+                const Vec3 wrist = rest + c * (0.56f * len);
+                const float reach = s[upper[k]].len.host() + s[fore[k]].len.host();
+                excess = std::max(excess, render::length(wrist - flt(s[upper[k]].pos)) - 0.93f * reach);
+            }
+            excess = std::min(excess, 0.3f);
+            if (excess > 0)
+                for (posture::Bone& b : s.bone) b.pos = b.pos + v3({0, 0, -excess});
+
+            for (int k = 0; k < 2; ++k) {
+                posture::Bone &one = s[upper[k]], &two = s[fore[k]], &h = s[hand[k]];
+                const HandFrame hf = hand_frame(h);
+                if (!(hf.len > 0)) continue;
+                const Vec3 palm = hf.palm * g.sides[size_t(k)];
+                const Vec3 local_z{0, 0, 1};
+                const float handed = render::dot(render::cross(hf.along, palm), local_z) >= 0 ? 1.0f : -1.0f;
+                const Vec3 grip = middle + xr * (k ? wide : -wide);
+                const Vec3 inwards = xr * (k ? -1.0f : 1.0f);
+                // Fingers forward along the column, a little after the forearm, the palm kept on the grip.
+                const Vec3 arm = unit(grip - flt(one.pos));
+                Vec3 fingers = unit(c * -1.0f + arm * 0.35f);
+                fingers = unit(fingers - inwards * render::dot(fingers, inwards));
+                const Vec3 thumbs = render::cross(fingers, inwards) * handed;
+                h.q = posture::align(v3(hf.along), v3(unit(local_z - hf.along * hf.along.z)), v3(fingers), v3(thumbs));
+                const Vec3 wrist = grip - fingers * (0.56f * hf.len) - inwards * (0.2f * hf.len);
+
+                // The arm: two bones from the shoulder to the wrist, the elbow down and out.
+                const float a = one.len.host(), b = two.len.host();
+                Vec3 shoulder = flt(one.pos), to = wrist - shoulder;
+                float d = render::length(to);
+                const Vec3 way = unit(to);
+                if (d > 0.99f * (a + b)) shoulder = shoulder + way * (d - 0.99f * (a + b)), d = 0.99f * (a + b);
+                d = std::max(d, std::fabs(a - b) + 0.01f);
+                const float along = (a * a - b * b + d * d) / (2 * d), off = std::sqrt(std::max(0.0f, a * a - along * along));
+                const Vec3 pole{k ? 0.6f : -0.6f, -1.0f, 0.15f};
+                const Vec3 elbow = shoulder + way * along + unit(pole - way * render::dot(pole, way)) * off;
+                one.pos = v3(shoulder);
+                one.q = posture::mul(posture::between(posture::bone_direction(one), v3(unit(elbow - shoulder))), one.q);
+                two.pos = posture::bone_end(one);
+                const Vec3 forward = unit(wrist - flt(two.pos));
+                two.q = posture::mul(posture::between(posture::bone_direction(two), v3(forward)), two.q);
+                // The forearm's twist follows the hand's, part way.
+                const posture::F twist = posture::signed_angle_about(posture::z_axis(two.q), posture::z_axis(h.q), v3(forward));
+                two.q = posture::mul(posture::axis_angle(v3(forward), twist * posture::f(0.6f)), two.q);
+                h.pos = v3(wrist);
+            }
+        }
+
+        } // namespace
+
+        std::array<float, 2> grip_palm_signs''')
+        sub(dc, '''void DriverFigure::pose(const posture::PostureInput& in) {
+            posture::Controls c = in.controls;
+            posture::solve(c, skeleton_, in.places, in.has_gaze ? &in.gaze : nullptr);
+        ''', '''void DriverFigure::pose(const posture::PostureInput& in, const float* wheel_turn) {
+            posture::Controls c = in.controls;
+            posture::solve(c, skeleton_, in.places, in.has_gaze ? &in.gaze : nullptr);
+            if (wheel_turn && models_.grip) hold_wheel(skeleton_, *models_.grip, *wheel_turn); // ours
+        ''')
+
+        sub(ch, 'std::optional<std::array<float, 7>> own_wheel_;', 'float own_wheel_axle_ = 0; // ours\n    std::optional<std::array<float, 7>> own_wheel_;')
+        sub(cv, '                own_wheel_ = std::array<float, 7>{p[12], p[13], p[14], p[8], p[9], p[10], own_steering->radius};\n',
+            '                own_wheel_ = std::array<float, 7>{p[12], p[13], p[14], p[8], p[9], p[10], own_steering->radius};\n'
+            '                own_wheel_axle_ = own_steering->axle;\n')
+        sub(cv, 't_unuploaded ? &unuploaded_ : nullptr, full ? &palms : nullptr);\n',
+            't_unuploaded ? &unuploaded_ : nullptr, full ? &palms : nullptr);\n'
+            '        if (full && own_wheel_) { // ours: the hands on the wheel that is seen\n'
+            '            const auto& w = *own_wheel_;\n'
+            '            driver_models_->grip = WheelGrip{{w[0], w[1], w[2]}, {w[3], w[4], w[5]}, w[6], own_wheel_axle_, palms};\n'
+            '        }\n')
+
+        sub('src/gt4r/app/race_world.cpp', '            else d.figure->pose(rp::driving_posture(d.cockpit, d.state.after, {}, {}, d.co_driver));\n',
+            '''            else { // ours: with the wheel's turn, the same the car's own wheel is drawn by
+                        const float turn = d.co_driver ? 0.0f : -rp::model_block(d.cockpit, d.state.after, false).wheel_angle.host();
+                        d.figure->pose(rp::driving_posture(d.cockpit, d.state.after, {}, {}, d.co_driver), d.co_driver ? nullptr : &turn);
+                    }
+        ''')
+        print('tangan menempel di setir, putaran setir seperti semula')
+        HOLD
+    - name: Pembalap di semua mobil mod
+      script: |
+        python3 - <<'ALL'
+        def sub(f, old, new, count=1):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == count, (f, old[:90], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        cv, ch, wc = 'src/gt4r/race/car_visual.cpp', 'src/gt4r/race/car_visual.h', 'src/gt4r/app/race_world.cpp'
+
+        # ---- Semua mobil mod dapat pembalap: juga yang tanpa body sendiri, yang "driver = no", dan yang donornya tanpa pembalap.
+        sub(ch, 'std::shared_ptr<const ModCarBody> mod_body', 'bool mod_car = false; // ours: a car the mods define\n        std::shared_ptr<const ModCarBody> mod_body')
+
+        sub(wc, '        const std::string key = folder + entry->model',
+            '        const bool mod_car = app.db()->mod_cars().def(entry->label) != nullptr; // ours\n'
+            '        const std::string key = (mod_car ? "mod:" : "") + folder + entry->model')
+        sub(wc, '            o.driver = setup.drivers;\n', '            o.driver = setup.drivers;\n            o.mod_car = mod_car && car::CarFile::is_car(*file);\n')
+        sub(wc, 'if (setup.drivers && o.mod_body) { // ours: a mod car gets a whole driver',
+            'if (setup.drivers && (o.mod_body || o.mod_car)) { // ours: a mod car gets a whole driver')
+
+        sub(cv, 'if (!opt.driver || (opt.mod_body && opt.mod_body->no_driver)) return; // ([model] driver = no)',
+            'if (!opt.driver || (!opt.mod_car && opt.mod_body && opt.mod_body->no_driver)) return; // ([model] driver = no; ours: not a mod car\'s)')
+        sub(cv, '''    const bool full = !opt.full_driver_set.empty() && mdls::is_mdls(opt.full_driver_set);
+            const ByteSpan set = full''', '''    // (a mod car with no body of its own keeps its donor's driver, where that is a whole one)
+            bool full = !opt.full_driver_set.empty() && mdls::is_mdls(opt.full_driver_set);
+            if (full && !opt.mod_body) try {
+                    full = (!c.driver && opt.driver_set.empty()) || posture::figure_class(read_cockpit_bytes(file).kind) != posture::FigureClass::Whole;
+                } catch (const std::exception&) {
+                }
+            const ByteSpan set = full''')
+        sub(cv, 'for (int seat = 0; seat < (cockpit.co_driver && !full ? 2 : 1); ++seat) cockpits_.push_back(posture::read_posture_cockpit(file, seat == 1));',
+            '''for (int seat = 0; seat < (cockpit.co_driver && !full ? 2 : 1); ++seat) try {
+                        cockpits_.push_back(posture::read_posture_cockpit(file, seat == 1));
+                    } catch (const std::exception&) { // ours: a donor without a cockpit: the places come from the wheel below
+                        if (!full) throw;
+                        cockpits_.push_back(posture::Cockpit{});
+                    }''')
+        sub(cv, '''                k.wheel_radius = k.wheel_radius + posture::f(reach * 0.4545f);
+                    }
+        ''', '''                k.wheel_radius = k.wheel_radius + posture::f(reach * 0.4545f);
+                        // A donor whose places are not a sitting driver's: a wheel where a race car has it, on the driver's side.
+                        const render::Vec3 apart{k.seat.x.host() - k.wheel.x.host(), k.seat.y.host() - k.wheel.y.host(), k.seat.z.host() - k.wheel.z.host()};
+                        if (const float d = render::length(apart); !(d > 0.3f && d < 1.1f)) {
+                            const int side = mb && mb->driver_side ? *mb->driver_side : -1;
+                            fit_driver(k, {0.33f * float(side), 0.72f, -0.1f, 0.0f, 0.34f, 0.94f, 0.155f}, reach);
+                        }
+                    }
+        ''')
+        print('pembalap untuk semua mobil mod')
+        ALL
+    - name: Tangan dan lengan pembalap lebih kurus
+      script: |
+        python3 - <<'SLIM'
+        def sub(f, old, new, count=1):
+            t = open(f, encoding='utf-8').read()
+            assert t.count(old) == count, (f, old[:90], t.count(old))
+            open(f, 'w', encoding='utf-8').write(t.replace(old, new))
+
+        sk, dc = 'src/gt4r/formats/model/mdls_skin.h', 'src/gt4r/race/driver_figure.cpp'
+
+        # ---- Tangan dan lengan pembalap mobil mod sedikit lebih kurus (panjangnya tetap, jadi grip di setir tidak berubah).
+        sub(sk, '    // Ours: the bind vertices that mostly follow `bone`, moved by',
+            '''    // Ours: every bind vertex that follows `bone` at all, moved by `f(position, normal, weight)`.
+            template <class Fn> void reweigh(u32 bone, Fn f) {
+                for (Skinned& k : skinned_) {
+                    float w = 0;
+                    for (int b = 0; b < 4; ++b)
+                        if (k.bones[size_t(b)] == bone) w += k.w[b];
+                    if (w > 0) f(k.p, k.n, w > 1 ? 1.0f : w);
+                }
+            }
+            // Ours: the bind vertices that mostly follow `bone`, moved by''')
+
+        sub(dc, '''// The fingers, past the knuckles, bent round''', '''// Ours: a limb drawn in towards its bone's line (in the bone's frame): `keep` of its thickness, its length as it was.
+        void slim_limb(const render::Vec3& along, float keep, float* p, float* n) {
+            const render::Vec3 at{p[0], p[1], p[2]}, normal{n[0], n[1], n[2]};
+            const render::Vec3 thick = at - along * render::dot(at, along);
+            const render::Vec3 to = at - thick * (1.0f - keep);
+            const float la = render::dot(normal, along);
+            render::Vec3 out = along * la + (normal - along * la) * (1.0f / keep);
+            const float len = render::length(out), was = render::length(normal);
+            if (len > 1e-6f) out = out * (was / len);
+            p[0] = to.x, p[1] = to.y, p[2] = to.z;
+            n[0] = out.x, n[1] = out.y, n[2] = out.z;
+        }
+
+        struct Slimmed {
+            int node;
+            float keep;
+        };
+        constexpr Slimmed kSlimmed[] = {{posture::kLHand, 0.80f},     {posture::kRHand, 0.80f},    {posture::kLForearm, 0.82f},
+                                        {posture::kRForearm, 0.82f},  {posture::kLUpperArm, 0.87f}, {posture::kRUpperArm, 0.87f}};
+
+        // The fingers, past the knuckles, bent round''')
+
+        sub(dc, '''        const int hands[2] = {posture::kLHand, posture::kRHand};
+                if (curl && !parts_[i].skinned) // ours: a hand of its own part, in its bone's frame
+        ''', '''        const int hands[2] = {posture::kLHand, posture::kRHand};
+                const auto line = [&](int node) { // ours: a bone's line, in its frame
+                    const posture::V3& v = skeleton_[node].vec;
+                    const render::Vec3 a{v.x.host(), v.y.host(), v.z.host()};
+                    const float len = render::length(a);
+                    return len > 1e-4f ? a * (1.0f / len) : render::Vec3{};
+                };
+                if (curl && !parts_[i].skinned) // ours: an arm or hand of its own part
+                    for (const Slimmed& s : kSlimmed)
+                        if (parts_[i].node == s.node && render::length(line(s.node)) > 0)
+                            for (gt3r::scene::Mesh& mesh : m.meshes)
+                                for (gt3r::scene::Vertex& v : mesh.vertices) slim_limb(line(s.node), s.keep, v.pos, v.normal);
+                if (curl && !parts_[i].skinned) // ours: a hand of its own part, in its bone's frame
+        ''')
+
+        sub(dc, '''        if (curl && parts_[i].skinned && parts_[i].node < 0) // ours: the hands within the skinned figure
+        ''', '''        if (curl && parts_[i].skinned && parts_[i].node < 0) // ours: the arms within the skinned figure, by each vertex's share
+                    for (const mdls::Bone& b : bones_)
+                        for (const Slimmed& s : kSlimmed) {
+                            if (b.name != posture::kNodeNames[s.node] || !(render::length(line(s.node)) > 0)) continue;
+                            const render::Vec3 along = line(s.node);
+                            const render::Mat4& ib = b.inverse_bind;
+                            bound_[i].reweigh(b.index, [&](float* p, float* n, float share) {
+                                const render::Vec3 local = ib.transform_point({p[0], p[1], p[2]});
+                                const render::Vec3 turned = ib.transform_point({n[0], n[1], n[2]}) - ib.transform_point({});
+                                float lp[3] = {local.x, local.y, local.z}, ln[3] = {turned.x, turned.y, turned.z};
+                                slim_limb(along, s.keep, lp, ln);
+                                const float dp[3] = {lp[0] - local.x, lp[1] - local.y, lp[2] - local.z};
+                                const float dn[3] = {ln[0] - turned.x, ln[1] - turned.y, ln[2] - turned.z};
+                                for (int r = 0; r < 3; ++r)
+                                    for (int j = 0; j < 3; ++j) p[r] += ib.at(j, r) * dp[j] * share, n[r] += ib.at(j, r) * dn[j] * share;
+                            });
+                        }
+                if (curl && parts_[i].skinned && parts_[i].node < 0) // ours: the hands within the skinned figure
+        ''')
+        print('tangan dan lengan lebih kurus')
+        SLIM
+    - name: Configure (Xcode)
+      script: |
+        echo "SDKROOT dari mesin: ${SDKROOT:-kosong}"
+        unset SDKROOT
+        xcodebuild -version
+        cmake --version
+        # SDK iPhone ditulis jelas supaya CMake tidak memakai SDK macOS
+        cmake -S . -B build-xcode -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0
+        grep -E "^CMAKE_OSX_SYSROOT" build-xcode/CMakeCache.txt
+        grep -q IPHONEOS_DEPLOYMENT_TARGET build-xcode/*.xcodeproj/project.pbxproj || { echo "STOP: proyek masih mengarah ke macOS"; exit 1; }
+    - name: Build app (unsigned)
+      script: |
+        unset SDKROOT
+        set -o pipefail
+        if ! cmake --build build-xcode --config Release --target gt4r -- -quiet 2>&1 | tee build.log; then
+          echo "===== ERROR PERTAMA ====="
+          grep -m3 -B25 -A8 -E "error:|CMake Error|Command .* failed" build.log || tail -n 60 build.log
+          exit 1
+        fi
+    - name: Unsigned IPA
+      script: |
+        app=$(find build-xcode -path '*Release-iphoneos/gt4r.app' -type d | head -n 1)
+        [ -n "$app" ] || { echo "::error::no gt4r.app"; exit 1; }
+        mkdir -p ipa/Payload && cp -R "$app" ipa/Payload/
+        (cd ipa && zip -qry ../gt4r-ios-mod-unsigned.ipa Payload)
+        # salinan dalam .zip supaya Safari di iPhone mau mengunduhnya sebagai file
+        zip -q gt4r-ios-mod.zip gt4r-ios-mod-unsigned.ipa
+    artifacts:
+      - gt4r-ios-mod-unsigned.ipa
+      - gt4r-ios-mod.zip
+      - build.log
