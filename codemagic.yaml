@@ -307,27 +307,44 @@ workflows:
                '        rows_.choice("Race engineer", {"Off", "On"}, v.race_engineer, [set](size_t i) { set([&](auto& n) { n.race_engineer = i == 1; }); });\n'
                '        rows_.choice("Spotter", {"Off", "On"}, v.spotter, [set](size_t i) { set([&](auto& n) { n.spotter = i == 1; }); });\n')
 
-        Path("src/gt4r/app/spotter_ios.mm").write_text("""// Race engineer and spotter voice on iPhone (Android uses Spotter.java).
+        Path("src/gt4r/app/spotter_ios.mm").write_text("""// Race engineer and spotter voice on iPhone (Android uses Spotter.java): a British voice; a line with '!' is shouted.
         #import <AVFoundation/AVFoundation.h>
+        #include <string>
+
+        static AVSpeechSynthesizer* engineer = nil;
+
+        static void gt4r_call(AVSpeechSynthesisVoice* voice, const std::string& part, float pitch, float rate) {
+            NSString* text = [NSString stringWithUTF8String:part.c_str()];
+            if (text.length == 0) return;
+            AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
+            line.voice = voice;
+            line.pitchMultiplier = pitch;
+            line.rate = rate;
+            line.volume = 1.0f;
+            [engineer speakUtterance:line];
+        }
 
         extern "C" void gt4r_ios_say(const char* words) {
             @autoreleasepool {
-                static AVSpeechSynthesizer* synth = nil;
                 static AVSpeechSynthesisVoice* voice = nil;
-                if (!synth) {
-                    synth = [[AVSpeechSynthesizer alloc] init];
-                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+                if (!engineer) {
+                    engineer = [[AVSpeechSynthesizer alloc] init];
+                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-GB"];
+                    for (AVSpeechSynthesisVoice* v in [AVSpeechSynthesisVoice speechVoices]) // a downloaded better voice, if any
+                        if ([v.language isEqualToString:@"en-GB"] && v.quality > voice.quality) voice = v;
                 }
                 if (!words) return;
                 const bool add = words[0] == '+'; // '+' waits its turn, anything else cuts in
-                NSString* text = [NSString stringWithUTF8String:words + (add ? 1 : 0)];
-                if (text.length == 0) return;
-                if (!add && synth.speaking) [synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-                AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
-                line.voice = voice;
-                line.rate = 0.55f;
-                line.volume = 1.0f;
-                [synth speakUtterance:line];
+                const std::string all = words + (add ? 1 : 0);
+                if (all.empty()) return;
+                if (!add && engineer.speaking) [engineer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                const size_t bang = all.find('!');
+                if (bang == std::string::npos) {
+                    gt4r_call(voice, all, 1.0f, 0.52f); // calm
+                } else {
+                    gt4r_call(voice, all.substr(0, bang + 1), 1.5f, 0.56f); // the shout
+                    gt4r_call(voice, all.substr(bang + 1), 1.25f, 0.57f);
+                }
             }
         }
         """, encoding="utf-8")
@@ -340,8 +357,35 @@ workflows:
             "  set_source_files_properties(${_spotter} PROPERTIES COMPILE_FLAGS -fobjc-arc)\n"
             '  target_link_libraries(gt4r PRIVATE "-framework AVFoundation")\n'
             "endif()\n")
+        # Nama mobil di depan: cukup merknya ("Toyota"); nama pendek dipakai kalau merknya tidak diketahui.
+        sub(r, "namespace {\nvoid spotter_say(const char* words) {", r"""#include <exception>
+        #include <map>
+        #include <string>
+        #include "gt4r/app/car_picker.h"
+        namespace {
+        std::string car_brand(gt4r::App* app, const std::string& label, const std::string& fallback) {
+            static std::map<std::string, std::string> kept;
+            if (const auto it = kept.find(label); it != kept.end()) return it->second;
+            std::string brand;
+            if (app) {
+                try {
+                    if (const gt4r::CarCatalog::Car* car = gt4r::CarCatalog::of(*app)->find(label)) brand = car->maker;
+                } catch (const std::exception&) {
+                }
+            }
+            return kept[label] = brand.empty() ? fallback : brand;
+        }
+        }  // namespace
+
+        """ + "namespace {\nvoid spotter_say(const char* words) {")
+        sub(r, "            const EngineerBoard board = engineer_update(n);\n",
+            "            for (size_t i = 0; i < cars.size(); ++i)\n"
+            "                if (n.has_front && flow.place(i) == h.place - 1) n.front_name = car_brand(app_, world_->car_label(i), n.front_name);\n"
+            "            const EngineerBoard board = engineer_update(n);\n")
+
         print("race engineer terpasang")
         VOICE
+
     - &s6
       name: Tombol ATUR kamera
       script: |
@@ -588,296 +632,7 @@ workflows:
             "(custom() && (custom()->mount == gt3r::race::CustomCamera::Mount::Follow || custom()->mount == gt3r::race::CustomCamera::Mount::Body));")
         print("kamera bisa diatur terpasang")
         CAM
-    - name: Komentator di balapan dan replay
-      script: |
-        python3 - <<'KOMEN'
-        from pathlib import Path
-
-        def sub(path, old, new):
-            p = Path(path)
-            s = p.read_text(encoding="utf-8")
-            assert s.count(old) == 1, f"{path}: bagian yang dicari tidak pas ({s.count(old)})"
-            p.write_text(s.replace(old, new), encoding="utf-8")
-
-        race = "src/gt4r/app/screen_race.cpp"
-
-        logic = r"""#ifdef SDL_PLATFORM_IOS
-        // Commentator (iPhone), in races and replays: talks only about what the race's own data shows.
-        // The race engineer always comes first: the commentator waits for him and is cut off when he speaks.
-        #include <exception>
-        #include <map>
-        #include <string>
-        #include <vector>
-        #include "gt4r/app/car_picker.h"
-        extern "C" void gt4r_ios_commentate(const char* words);
-        extern "C" bool gt4r_ios_engineer_busy();
-        extern "C" bool gt4r_ios_commentator_busy();
-
-        namespace {
-        // The car's maker ("Toyota") is all the voices say; the car's short name only when no maker is known.
-        std::string car_brand(gt4r::App* app, const std::string& label, const std::string& fallback) {
-            static std::map<std::string, std::string> kept;
-            if (const auto it = kept.find(label); it != kept.end()) return it->second;
-            std::string brand;
-            if (app) {
-                try {
-                    if (const gt4r::CarCatalog::Car* car = gt4r::CarCatalog::of(*app)->find(label)) brand = car->maker;
-                } catch (const std::exception&) {
-                }
-            }
-            return kept[label] = brand.empty() ? fallback : brand;
-        }
-
-        struct CommentNow {
-            size_t target = 0;
-            std::vector<std::string> names;
-            std::vector<int> places;
-            int lap = 1, laps = 0, kmh = 0;
-            bool live = false, no_lap = false, finished = false, off = false, side = false, braking = false;
-            double time = 0;                       // race time of the picture shown, seconds
-            float front_gap = -1, back_gap = -1;   // seconds to the car ahead and behind, -1: none
-        };
-
-        void commentate(const CommentNow& n) {
-            static Uint64 last_call = 0, talk_at = 0, engineer_at = 0, place_since = 0, hold_until = 0;
-            static double last_time = 0, battle_at = -100, off_at = -100, side_at = -100, brake_at = -100;
-            static int place = 0, seen = 0, lap = 0, leader = -1, turn = 0, last_kind = -1;
-            static size_t target = 0;
-            static bool finished = false, was_live = false, intro = false, new_car = false;
-
-            const Uint64 ms = SDL_GetTicks();
-            const int count = int(n.names.size());
-            if (n.target >= n.names.size() || n.places.size() != n.names.size()) return;
-            const std::string& me = n.names[n.target];
-            const int now_place = n.places[n.target];
-            auto at_place = [&](int p) {
-                for (int i = 0; i < count; ++i)
-                    if (n.places[i] == p) return i;
-                return -1;
-            };
-            auto say = [&](const std::string& words) {
-                gt4r_ios_commentate(words.c_str());
-                talk_at = ms, hold_until = ms + 700;
-            };
-            auto nth = [](int p) {
-                const int t = p % 100, u = p % 10;
-                return std::to_string(p) + (t > 10 && t < 14 ? "th" : u == 1 ? "st" : u == 2 ? "nd" : u == 3 ? "rd" : "th");
-            };
-            auto seconds = [](float g) {
-                const int tenths = int(g * 10.0f + 0.5f);
-                if (tenths < 1) return std::string("less than a tenth of a second");
-                return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " seconds";
-            };
-            const int first = at_place(1);
-            auto rival = [&](int i) { return n.names[i] == me ? "other " + n.names[i] : n.names[i]; };
-
-            const bool opened = last_call == 0 || n.live != was_live || (ms - last_call > 1500 && std::fabs(n.time - last_time) > 1.0) ||
-                                (n.live && n.time < last_time - 3.0); // a new race or replay
-            const bool jumped = !opened && (n.time < last_time - 0.5 || n.time > last_time + 4.0); // scrubbed
-            const bool switched = n.target != target;
-            last_call = ms, last_time = n.time, was_live = n.live;
-            if (opened || jumped || switched) {
-                target = n.target, place = seen = now_place, lap = n.lap, leader = first, finished = n.finished;
-                battle_at = off_at = side_at = brake_at = -100;
-                talk_at = ms;
-                if (opened) intro = true, new_car = false;
-                else if (switched && !jumped) new_car = true;
-                return;
-            }
-
-            if (gt4r_ios_engineer_busy()) engineer_at = ms;
-            const bool talking = gt4r_ios_commentator_busy() || ms < hold_until;
-            const bool clear = engineer_at == 0 || ms - engineer_at >= 1200; // the engineer has finished
-            if (talking || !clear) talk_at = ms;
-            if (!clear) return;
-            if (n.finished && !finished) { // the flag cuts in
-                finished = true, intro = new_car = false, place = seen = now_place;
-                if (count == 1) say("Chequered flag! The " + me + " crosses the line.");
-                else if (now_place == 1) say("Yes! The " + me + " wins the race! What a drive!");
-                else say("Chequered flag! The " + me + " finishes in " + nth(now_place) + " place.");
-                return;
-            }
-            if (talking || finished) return;
-            if (intro || new_car) {
-                std::string words = !intro ? "Now we are with the " : n.live ? "Welcome to the race! We are following the " : "Welcome to the replay. We are following the ";
-                words += me;
-                if (count > 1) words += ", running " + nth(now_place) + " of " + std::to_string(count);
-                intro = new_car = false;
-                say(words + ".");
-                return;
-            }
-            if (now_place != seen) seen = now_place, place_since = ms;
-            if (count > 1 && first >= 0 && leader >= 0 && first != leader) {
-                const bool lost = size_t(leader) == n.target;
-                leader = first;
-                if (lost || size_t(first) == n.target) place = seen = now_place;
-                say(lost ? "Unbelievable! The " + rival(first) + " snatches the lead from the " + me + "!" : "Look at that! We have a new leader, the " + (size_t(first) == n.target ? me : rival(first)) + "!");
-            } else if (seen != place && ms - place_since >= 700) {
-                const bool up = seen < place, one = seen - place == 1 || place - seen == 1;
-                const int other = one ? at_place(up ? seen + 1 : seen - 1) : -1;
-                std::string words;
-                if (up) words = "What a move! The " + me + (other >= 0 ? " gets past the " + rival(other) : std::string(" is on the move")) + "! Up into ";
-                else words = "Oh! " + (other >= 0 ? "The " + rival(other) + " finds a way past the " + me : "The " + me + " is losing ground") + ". Down to ";
-                place = seen;
-                say(words + nth(seen) + " place.");
-            } else if (n.off && n.time - off_at > 8) {
-                off_at = n.time;
-                say(turn % 2 ? "Oh no! The " + me + " is off the road!" : "Disaster! The " + me + " runs wide and into the rough!");
-            } else if (!n.live && !n.no_lap && n.laps > 1 && n.lap != lap) { // (live: the engineer reads the laps)
-                const bool next = n.lap > lap && n.lap <= n.laps;
-                lap = n.lap;
-                if (next && n.lap == n.laps) say("Here we go! Final lap! This is it!");
-                else if (next) say("That is lap " + std::to_string(n.lap) + " of " + std::to_string(n.laps) + " under way.");
-            } else if (!n.live && n.side && n.time - side_at > 10) { // (live: the spotter calls it)
-                side_at = n.time;
-                say("Side by side! Neither one gives an inch!");
-            } else if (now_place > 1 && n.front_gap >= 0 && n.front_gap < 0.5f && n.time > 5 && n.time - battle_at > 10) {
-                const int front = at_place(now_place - 1);
-                if (front >= 0) battle_at = n.time, say("Look at this! The " + me + " is right on the tail of the " + rival(front) + ". What a battle!");
-            } else if (n.braking && n.time - brake_at > 15) {
-                brake_at = n.time;
-                say(turn % 2 ? "Hard on the brakes! That is very late!" : "Big braking from the " + me + "!");
-            } else if (n.time > 3 && ms - talk_at >= Uint64(n.live ? 3500 : 2200)) { // fill the silence with what is true now
-                const int front = at_place(now_place - 1), back = at_place(now_place + 1);
-                for (int k = 0; k < 6; ++k) {
-                    const int kind = (turn + k) % 6;
-                    if (kind == last_kind) continue;
-                    std::string words;
-                    if (kind == 0 && n.kmh >= 200) words = "Look at that speed! " + std::to_string(n.kmh) + " kilometres an hour!";
-                    else if (kind == 0 && n.kmh >= 80) words = std::to_string(n.kmh) + " kilometres an hour on the clock for the " + me + ".";
-                    else if (kind == 1 && front >= 0 && n.front_gap >= 0)
-                        words = n.front_gap < 1.0f ? "The " + rival(front) + " is right there, only " + seconds(n.front_gap) + " ahead!"
-                                                   : "The " + rival(front) + " is " + seconds(n.front_gap) + " up the road.";
-                    else if (kind == 2 && back >= 0 && n.back_gap >= 0)
-                        words = n.back_gap < 1.0f ? "Pressure! The " + rival(back) + " is only " + seconds(n.back_gap) + " behind!"
-                                                  : "Behind them, the " + rival(back) + " sits " + seconds(n.back_gap) + " back.";
-                    else if (kind == 3 && count > 1 && first >= 0)
-                        words = now_place == 1 ? "The " + me + " leads the way, and looking good out in front."
-                                               : "The " + me + " runs " + nth(now_place) + ", while the " + rival(first) + " leads the race.";
-                    else if (kind == 4 && !n.no_lap && n.laps > 1 && n.laps - n.lap >= 1)
-                        words = std::to_string(n.laps - n.lap) + (n.laps - n.lap == 1 ? " lap" : " laps") + " to go after this one.";
-                    else if (kind == 5 && n.kmh >= 80)
-                        words = turn % 2 ? "The " + me + " is really pushing now." : "Great driving to watch here.";
-                    if (words.empty()) continue;
-                    last_kind = kind, turn = turn + k + 1;
-                    say(words);
-                    break;
-                }
-            }
-        }
-        }  // namespace
-        #endif
-
-        """
-
-        sub(race, "namespace {\nvoid spotter_say(const char* words) {", logic + "namespace {\nvoid spotter_say(const char* words) {")
-
-        sub(race, "        h.finished = flow.player_finished();\n", """        h.finished = flow.player_finished();
-        #ifdef SDL_PLATFORM_IOS
-                if (!menu_scene_ && !demonstrating() && (replaying() || !replaying_) && target < cars.size()) {
-                    CommentNow c;
-                    c.target = target, c.lap = h.lap, c.laps = h.laps, c.no_lap = h.no_lap, c.live = !replaying_;
-                    for (size_t i = 0; i < cars.size(); ++i) c.names.push_back(car_brand(app_, world_->car_label(i), world_->car_short_name(i))), c.places.push_back(flow.place(i));
-                    c.finished = flow.car(target).finished;
-                    c.time = double(flow.steps_since_start()) * step_length();
-                    const float speed = std::fabs(cars[target].speed);
-                    c.kmh = int(speed * 3.6f);
-                    c.braking = cars[target].brake > 0.8f && speed > 45.0f;
-                    int off = 0, kerb = 0;
-                    for (const race::WheelState& w : cars[target].wheels) {
-                        if (!w.on_ground) continue;
-                        if (world_->soft_material(w.material)) ++off;
-                        if (w.surface & 1) ++kerb;
-                    }
-                    c.off = off >= 3 && kerb == 0 && speed > 8.0f;
-                    for (const HudState::Blip& b : h.radar)
-                        if (std::fabs(b.x) > 1.0f && std::fabs(b.x) < 4.0f && std::fabs(b.z) < 3.0f && speed > 8.0f) c.side = true;
-                    for (const HudState::Rel& r : h.relative) {
-                        if (r.me) continue;
-                        if (r.place == flow.place(target) - 1) c.front_gap = std::fabs(r.gap);
-                        if (r.place == flow.place(target) + 1) c.back_gap = std::fabs(r.gap);
-                    }
-                    commentate(c);
-                }
-        #endif
-        """)
-
-        sub(race, "            const EngineerBoard board = engineer_update(n);\n",
-            "#ifdef SDL_PLATFORM_IOS\n"
-            "            for (size_t i = 0; i < cars.size(); ++i)\n"
-            "                if (n.has_front && flow.place(i) == h.place - 1) n.front_name = car_brand(app_, world_->car_label(i), n.front_name);\n"
-            "#endif\n"
-            "            const EngineerBoard board = engineer_update(n);\n")
-
-        voices = Path("src/gt4r/app/spotter_ios.mm")
-        assert voices.exists(), "spotter_ios.mm belum dibuat"
-        voices.write_text("""// Race engineer and commentator voices on iPhone. The engineer comes first.
-        #import <AVFoundation/AVFoundation.h>
-        #include <string>
-
-        static AVSpeechSynthesizer* engineer = nil;
-        static AVSpeechSynthesizer* commentator = nil;
-
-        extern "C" bool gt4r_ios_engineer_busy() { return engineer.speaking; }
-        extern "C" bool gt4r_ios_commentator_busy() { return commentator.speaking; }
-
-        extern "C" void gt4r_ios_say(const char* words) {
-            @autoreleasepool {
-                static AVSpeechSynthesisVoice* voice = nil;
-                if (!engineer) {
-                    engineer = [[AVSpeechSynthesizer alloc] init];
-                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
-                }
-                if (!words) return;
-                const bool add = words[0] == '+'; // '+' waits its turn, anything else cuts in
-                NSString* text = [NSString stringWithUTF8String:words + (add ? 1 : 0)];
-                if (text.length == 0) return;
-                if (commentator.speaking) [commentator stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-                if (!add && engineer.speaking) [engineer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-                AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
-                line.voice = voice;
-                line.rate = 0.55f;
-                line.volume = 1.0f;
-                [engineer speakUtterance:line];
-            }
-        }
-
-        static void gt4r_call(AVSpeechSynthesisVoice* voice, const std::string& part, float pitch, float rate) {
-            NSString* text = [NSString stringWithUTF8String:part.c_str()];
-            if (text.length == 0) return;
-            AVSpeechUtterance* line = [AVSpeechUtterance speechUtteranceWithString:text];
-            line.voice = voice;
-            line.pitchMultiplier = pitch;
-            line.rate = rate;
-            line.volume = 1.0f;
-            [commentator speakUtterance:line];
-        }
-
-        extern "C" void gt4r_ios_commentate(const char* words) {
-            @autoreleasepool {
-                static AVSpeechSynthesisVoice* voice = nil;
-                if (!commentator) {
-                    commentator = [[AVSpeechSynthesizer alloc] init];
-                    voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-GB"];
-                    for (AVSpeechSynthesisVoice* v in [AVSpeechSynthesisVoice speechVoices]) // a downloaded better voice, if any
-                        if ([v.language isEqualToString:@"en-GB"] && v.quality > voice.quality) voice = v;
-                }
-                if (!words || engineer.speaking) return;
-                if (commentator.speaking) [commentator stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-                const std::string all = words;
-                const size_t bang = all.find('!');
-                if (bang == std::string::npos) {
-                    gt4r_call(voice, all, 1.0f, 0.52f); // calm
-                } else {
-                    gt4r_call(voice, all.substr(0, bang + 1), 1.5f, 0.56f); // the shout
-                    gt4r_call(voice, all.substr(bang + 1), 1.25f, 0.57f);
-                }
-            }
-        }
-        """, encoding="utf-8")
-        print("komentator (balapan dan replay) terpasang")
-        KOMEN
-    - &s8
+    - &s7
       name: Efek cahaya matahari
       script: |
         python3 - <<'SUN'
@@ -946,7 +701,7 @@ workflows:
         p.write_text(s.replace(mark, mark + extra), encoding="utf-8")
         print("efek cahaya matahari terpasang")
         SUN
-    - &s9
+    - &s8
       name: Setir mobil ikut belok
       script: |
         python3 - <<'STEER'
@@ -1313,7 +1068,7 @@ workflows:
         """)
         print("setir ikut belok terpasang")
         STEER
-    - &s10
+    - &s9
       name: Pembalap badan lengkap pegang setir, gerak setir halus
       script: |
         python3 - <<'DRIVER'
@@ -1426,41 +1181,23 @@ workflows:
             assert t.count(old) == 1, (f, old[:80], t.count(old))
             open(f, 'w', encoding='utf-8').write(t.replace(old, new))
 
-        # ---- 1. The voices on their own queue: making a voice and starting a line can hold the game's thread for many frames.
+        # ---- 1. The voice on its own queue: making a voice and starting a line can hold the game's thread for many frames.
         mm = 'src/gt4r/app/spotter_ios.mm'
         sub(mm, '#include <string>\n',
-            '#include <atomic>\n#include <string>\n\n'
-            '// Everything the voices do runs here, off the game\'s thread.\n'
+            '#include <string>\n\n'
+            '// Everything the voice does runs here, off the game\'s thread.\n'
             'static dispatch_queue_t gt4r_voices() {\n'
             '    static dispatch_queue_t queue = dispatch_queue_create("gt4r.voices", DISPATCH_QUEUE_SERIAL);\n'
             '    return queue;\n'
-            '}\n'
-            'static std::atomic<int> engineer_waiting{0}, commentator_waiting{0};\n')
-        sub(mm, 'extern "C" bool gt4r_ios_engineer_busy() { return engineer.speaking; }\n',
-            'extern "C" bool gt4r_ios_engineer_busy() { return engineer_waiting > 0 || engineer.speaking; }\n')
-        sub(mm, 'extern "C" bool gt4r_ios_commentator_busy() { return commentator.speaking; }\n',
-            'extern "C" bool gt4r_ios_commentator_busy() { return commentator_waiting > 0 || commentator.speaking; }\n')
+            '}\n')
         sub(mm, 'extern "C" void gt4r_ios_say(const char* words) {\n', 'static void gt4r_say_now(const char* words) {\n')
-        sub(mm, 'extern "C" void gt4r_ios_commentate(const char* words) {\n', 'static void gt4r_commentate_now(const char* words) {\n')
         t = open(mm, encoding='utf-8').read()
         t += '''
         extern "C" void gt4r_ios_say(const char* words) {
             if (!words) return;
             const std::string copy = words;
-            ++engineer_waiting;
             dispatch_async(gt4r_voices(), ^{
                 gt4r_say_now(copy.c_str());
-                --engineer_waiting;
-            });
-        }
-
-        extern "C" void gt4r_ios_commentate(const char* words) {
-            if (!words) return;
-            const std::string copy = words;
-            ++commentator_waiting;
-            dispatch_async(gt4r_voices(), ^{
-                gt4r_commentate_now(copy.c_str());
-                --commentator_waiting;
             });
         }
         '''
@@ -1474,7 +1211,8 @@ workflows:
         sub('engine/gt3r/src/base/hitch.h', "constexpr u64 kSlowNs = 250'000'000;", "constexpr u64 kSlowNs = 60'000'000; // ours")
         print('optimasi frame drop terpasang')
         PERF
-    - &s12
+
+    - &s11
       name: LAMP mematikan lensa lampu juga, posisi tombol tersimpan
       script: |
         python3 - <<'LAMP2'
@@ -1558,7 +1296,7 @@ workflows:
             '    if (tod_.moving() || lap_tod_ || lamps_override_ >= 0) {\n')
         print('LAMP: lensa ikut mati, posisi tombol tersimpan')
         LAMP2
-    - &s13
+    - &s12
       name: Tangan pembalap menggenggam setir
       script: |
         python3 - <<'GRIP'
@@ -1749,7 +1487,7 @@ workflows:
             'std::make_unique<DriverModels>(*ctx_, set, name, opt.frame_alpha, t_unuploaded ? &unuploaded_ : nullptr, full ? &palms : nullptr);')
         print('tangan menggenggam setir, pembalap di semua mobil mod')
         GRIP
-    - &s14
+    - &s13
       name: Tombol lampu jauh (tahan) dan ikon lampu
       script: |
         python3 - <<'HIGH'
@@ -1857,7 +1595,7 @@ workflows:
         ''')
         print('tombol lampu jauh dan ikon lampu terpasang')
         HIGH
-    - &s15
+    - &s14
       name: Tangan menempel di setir dan ikut putarannya
       script: |
         python3 - <<'HOLD'
@@ -1989,7 +1727,7 @@ workflows:
         ''')
         print('tangan menempel di setir, putaran setir seperti semula')
         HOLD
-    - &s16
+    - &s15
       name: Pembalap di semua mobil mod
       script: |
         python3 - <<'ALL'
@@ -2040,7 +1778,7 @@ workflows:
         ''')
         print('pembalap untuk semua mobil mod')
         ALL
-    - &s17
+    - &s16
       name: Tangan dan lengan pembalap lebih kurus
       script: |
         python3 - <<'SLIM'
@@ -2125,7 +1863,7 @@ workflows:
         ''')
         print('tangan dan lengan lebih kurus')
         SLIM
-    - &s18
+    - &s17
       name: Radar mobil (bawaan app, diatur di edit layout)
       script: |
         python3 - <<'RADAR'
@@ -3042,7 +2780,7 @@ workflows:
                 "ctl_.set_switches({.ghost = true, .line = true, .lights = true, .high = true, .radar = true});")
         print("radar terpasang")
         RADAR
-    - &s19
+    - &s18
       name: "HUD ACC Vrey: gambar 1 dari 3"
       script: |
         mkdir -p vrey_png
@@ -3908,7 +3646,7 @@ workflows:
         tQvI/e/5APR6CkrMXjJxy+zW45bqpg6r8BjT83D1IP/Ax9H+xN7zMBP3zYOCJiOTHqRu1qvGQHdfVXnNq1hluDSWInjuc5liZgRS
         rBBh2yZ5y5b0d1/zJjjEn1Cfi0RsMMmW2YGhysmed6UbW6nYqJNuVMnfLg+MuWMGa9vgbvD0VkjuJMKRQCLf7NT1PRIb24fQXH27
         VREY
-    - &s20
+    - &s19
       name: "HUD ACC Vrey: gambar 2 dari 3"
       script: |
         mkdir -p vrey_png
@@ -4774,7 +4512,7 @@ workflows:
         wmQk4RYbehrTu2BMnPtgr9mjdrHqkotozdyQ7ljGq2Uqyh6XatvXp+5H70EED5SpuyPdfq6n6PjT7atrMz/95vxvEqZNpc0x1Qrt
         SWb3S/3hE7YWdAK5jkighmzfTurHxF2Ujn0YZpFLu/NGeojuSHiHW7tkxgCGcwizSobjNyKgmlNKQa/adBaebgIj7D2COgzXeXJ+
         VREY
-    - &s21
+    - &s20
       name: "HUD ACC Vrey: gambar 3 dari 3"
       script: |
         mkdir -p vrey_png
@@ -5614,7 +5352,7 @@ workflows:
         b9iFc0Svd5ZuUGpSrXIZmG1l9TbXQjfgqngyHx7hWysGogiQlJsDcwUXH+8tt41bKD+mGRpUWVP544eT16F36l0uQ2/HAAAAtG5K
         /tODkiYAAevXC4CwDuuDSrGxxGf7AgAAAAAEWVo=
         VREY
-    - &s22
+    - &s21
       name: "HUD ACC Vrey (ditulis sebagai kode)"
       script: |
         python3 - <<'VREY'
@@ -5715,6 +5453,9 @@ workflows:
                 // ---- The shapes.
                 // How far a part moves to keep to its side of the screen (and clear of the touch controls).
                 const auto moved = [](u8 side, float left, float y, float w, float h) {
+                    // The standings tower stays in one piece: its rows below the middle of the screen are not pushed right to clear
+                    // the touch controls, as the game would do with any left-hand part there.
+                    if (side == L) y = std::min(y, 239.0f);
                     const DisplayPlace place{0, int(std::floor(left)), int(y), std::max(1, int(w)), std::max(1, int(h)), side, 0};
                     return race::place_rect(place, w, h, true).x - float(place.x);
                 };
@@ -6584,9 +6325,9 @@ workflows:
     - *s4
     - *s5
     - *s6
+    - *s7
     - *s8
     - *s9
-    - *s10
     - name: "Optimasi frame drop (Android)"
       script: |
         python3 - <<'PERF'
@@ -6603,6 +6344,7 @@ workflows:
         sub('engine/gt3r/src/base/hitch.h', "constexpr u64 kSlowNs = 250'000'000;", "constexpr u64 kSlowNs = 60'000'000; // ours")
         print('optimasi frame drop terpasang')
         PERF
+    - *s11
     - *s12
     - *s13
     - *s14
@@ -6613,7 +6355,6 @@ workflows:
     - *s19
     - *s20
     - *s21
-    - *s22
     - name: "Suara race engineer di Android"
       script: |
         python3 - <<'DROIDVOICE'
@@ -6642,8 +6383,8 @@ workflows:
                     if (tts == null) {
                         tts = new TextToSpeech(activity.getApplicationContext(), status -> {
                             if (status == TextToSpeech.SUCCESS) {
-                                tts.setLanguage(Locale.US);
-                                tts.setSpeechRate(1.1f);
+                                // The British voice; the American one on a phone without it.
+                                if (tts.setLanguage(Locale.UK) < TextToSpeech.LANG_AVAILABLE) tts.setLanguage(Locale.US);
                                 ready = true;
                             }
                         });
@@ -6651,6 +6392,9 @@ workflows:
                     if (!ready || words.isEmpty()) return;
                     final boolean add = words.charAt(0) == '+'; // '+' waits its turn, anything else cuts in
                     final String line = add ? words.substring(1) : words;
+                    final boolean shout = line.indexOf('!') >= 0; // a line with '!' is shouted
+                    tts.setPitch(shout ? 1.3f : 1.0f);
+                    tts.setSpeechRate(shout ? 1.15f : 1.05f);
                     if (!line.isEmpty()) tts.speak(line, add ? TextToSpeech.QUEUE_ADD : TextToSpeech.QUEUE_FLUSH, null, "engineer");
                 });
             }
