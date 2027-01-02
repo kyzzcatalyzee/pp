@@ -1,0 +1,46 @@
+# Build APK di GitHub Actions (gratis untuk repo public). Simpan sebagai .github/workflows/apk-mod.yml
+# Langkah-langkahnya diambil dari workflow "android-mod" di codemagic.yaml, jadi codemagic.yaml harus ada di branch yang sama.
+name: apk-mod
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - codemagic.yaml
+      - .github/workflows/apk-mod.yml
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+      - name: Build APK
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y python3-yaml
+          cp codemagic.yaml "$RUNNER_TEMP/cm.yaml"   # disalin dulu: langkah pertama mengganti isi folder dengan kode dev
+          python3 -u - <<'RUN'
+          import os, subprocess, sys, yaml
+          tmp = os.environ["RUNNER_TEMP"]
+          steps = yaml.safe_load(open(tmp + "/cm.yaml", encoding="utf-8"))["workflows"]["android-mod"]["scripts"]
+          for n, step in enumerate(steps, 1):
+              print("::group::%d. %s" % (n, step["name"]), flush=True)
+              path = "%s/step%d.sh" % (tmp, n)
+              open(path, "w", encoding="utf-8").write(step["script"])
+              code = subprocess.call(["bash", "-e", path])
+              print("::endgroup::", flush=True)
+              if code:
+                  sys.exit("GAGAL di langkah %d: %s" % (n, step["name"]))
+          RUN
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gt4r-mod-apk
+          path: gt4r-mod.apk
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
