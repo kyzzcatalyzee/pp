@@ -6280,6 +6280,167 @@ workflows:
         sub(s, '"Original (the chosen mod is off)"', '"ACC HUD Vrey (the chosen mod is off)"')
         print("HUD ACC Vrey terpasang sebagai kode")
         VREY
+    - &s22
+      name: "Bloom lampu dan bentuk cahaya lampu depan"
+      script: |
+        python3 - <<'LAMPFX'
+        # Bloom di sekitar lampu mobil, dan pangkal cahaya lampu depan di jalan: dua lengkungan yang menyatu, memudar halus.
+        import os, re, subprocess
+        from pathlib import Path
+
+        # Patch engine dari developer dipasang dulu (CMake nanti tahu sudah terpasang).
+        subprocess.run(['cmake', '-DCMAKE_SOURCE_DIR=' + os.getcwd(), '-DGT3R_DIR=' + os.getcwd() + '/engine/gt3r',
+                        '-P', 'cmake/ApplyGt3rPatches.cmake'], check=True)
+
+        POOL = r'''// Ours: a beam from each headlamp, run into one shape. s: metres beside the middle, z: metres ahead of the lamps,
+        // road: 1 on the ground, where the light starts rounded (a lobe before each lamp, curving away outward) and faded in.
+        float beam_pool(float s, float z, float road)
+        {
+            vec2 e = abs(vec2(s - 0.62, s + 0.62));                   // metres from each headlamp's line
+            vec2 edge = clamp((vec2(0.65) - e / (z + 0.6)) * 2.857, vec2(0.0), vec2(1.0));
+            float cone = edge.x + edge.y - edge.x * edge.y;
+            float wide = max(abs(s) - 0.62, 0.0);
+            float mid = clamp(1.0 - s * s * 2.6, 0.0, 1.0);           // between the lamps
+            float start = 0.8 + 0.36 * wide * wide + 0.6 * mid * mid;
+            float rise = clamp((z - start) * 0.5, 0.0, 1.0);
+            return cone * mix(1.0, rise * rise * (3.0 - 2.0 * rise), road);
+        }
+        '''
+        LIGHT = r'''vec3 beam_light()
+        {
+            int mask = int(u.camera_pos.w + 0.5);
+            float sum = 0.0;
+            for (int i = 0; i < 8; i++)
+            {
+                if (((mask >> i) & 1) == 0) continue;
+                vec3 d = v_world - b.pos[i].xyz;
+                float z = dot(d, b.fwd[i].xyz);
+                if (z < 0.5) continue;
+                float h = dot(d, b.up[i].xyz);
+                float s = dot(d, b.right[i].xyz);
+                float y = h / z;
+                float d2 = dot(d, d);
+                if (y > 0.05 || d2 > b.info.z || abs(s) - 0.62 > 0.65 * (z + 0.6)) continue;
+                float across = beam_pool(s, z, clamp(-4.0 * h - 1.0, 0.0, 1.0));
+                float zb = b.fwd[i].w; // a car ahead in this beam: the distance to its tail (0: none)
+                if (zb > 0.0 && z > zb)
+                {
+                    float grow = z / zb;
+                    float beside = abs(s - b.up[i].w * grow);          // from the middle of its shadow
+                    float hide = clamp((0.95 * grow - beside) * 2.0, 0.0, 1.0) * clamp((0.6 - h / grow) * 4.0, 0.0, 1.0)
+                                 * clamp((z - zb - 0.2) * 2.0, 0.0, 1.0);
+                    across *= 1.0 - 0.9 * hide;
+                }
+                float cut = clamp((0.05 - y) * (1.0 / 0.055), 0.0, 1.0);
+                float along = clamp((b.info.z - d2) * b.info.w, 0.0, 1.0) / (1.0 + d2 * b.info.y);
+                sum += b.pos[i].w * across * cut * along;
+            }
+            return b.rgb.xyz * min(sum, 1.4);
+        }
+        '''
+
+        glsl = POOL + LIGHT
+        msl = (glsl.replace('vec2', 'float2').replace('vec3', 'float3')
+                   .replace('float beam_pool(', 'static float beam_pool(')
+                   .replace('float3 beam_light()', 'float3 beam_light(constant FragmentUniforms& u, thread float3& v_world, constant Beams& b)'))
+
+        def quoted(code):
+            return ['    "%s\\n"' % line for line in code.rstrip('\n').split('\n')]
+
+        shaders = Path('engine/gt3r/src/render/shaders')
+        source = shaders / 'model.frag'
+        t = source.read_text(encoding='utf-8')
+        t, n = re.subn(r'vec3 beam_light\(\)\s*\{.*?\n\}\n', lambda m: glsl, t, flags=re.S)
+        assert n == 1, n
+        source.write_text(t, encoding='utf-8')
+
+        for name in ('model_frag_beam.h', 'model_frag_beam_plain.h'):
+            f = shaders / 'generated' / name
+            lines = f.read_text(encoding='utf-8').split('\n')
+            for start, code in (('"float3 beam_light(', msl), ('"highp vec3 beam_light()', glsl)):
+                a = [i for i, line in enumerate(lines) if line.strip().startswith(start)]
+                assert len(a) == 1, (name, start, len(a))
+                b = next(i for i in range(a[0], len(lines)) if lines[i].strip() == '"}\\n"')
+                lines[a[0]:b + 1] = quoted(code)
+            f.write_text('\n'.join(lines), encoding='utf-8')
+
+        # Mobil di depan menghalangi cahaya: tiap sorot membawa jarak dan posisi mobil terdekat di depannya.
+        def sub(f, old, new):
+            p = Path(f)
+            t = p.read_text(encoding='utf-8')
+            assert t.count(old) == 1, (f, old[:80], t.count(old))
+            p.write_text(t.replace(old, new), encoding='utf-8')
+
+        view = 'engine/gt3r/src/render/view3d.'
+        sub(view + 'h', '        Vec3 pos, fwd, up;\n        float strength = 0;\n',
+            '        Vec3 pos, fwd, up;\n        float strength = 0;\n'
+            '        float block_z = 0, block_x = 0; // ours: a car ahead in the beam, metres to its tail and right of the middle (0: none)\n')
+        sub(view + 'cpp', '        b.pos[k][3] = m.strength;\n',
+            '        b.pos[k][3] = m.strength;\n        b.fwd[k][3] = m.block_z, b.up[k][3] = m.block_x; // ours\n')
+        sub('src/gt4r/app/race_world.cpp', '        b.strength = std::clamp(strength, 0.0f, 1.0f);\n',
+            '        b.strength = std::clamp(strength, 0.0f, 1.0f);\n'
+            '        // Ours: the nearest other car ahead in the beam, whose shadow the shader draws behind it (cars about 4.4 m long).\n'
+            '        const RVec right = render::normalize(render::cross(b.fwd, b.up));\n'
+            '        for (size_t j = 0; j < std::min(cars.size(), car_visuals_.size()); ++j) {\n'
+            '            if (j == i) continue;\n'
+            '            const RVec to = car_visuals_[j]->body_matrix(cars[j]).transform_point({0, 0, 0}) - b.pos;\n'
+            '            const float tail = render::dot(to, b.fwd) - 2.2f, side = render::dot(to, right);\n'
+            '            if (tail < -0.3f || tail > 60.0f || std::fabs(side) > 0.65f * tail + 2.0f || std::fabs(render::dot(to, b.up)) > 2.0f) continue;\n'
+            '            const float at = std::max(tail, 0.4f); // (nose to tail: still in the way)\n'
+            '            if (b.block_z == 0 || at < b.block_z) b.block_z = at, b.block_x = side;\n'
+            '        }\n')
+
+        # Bloom: digambar bersama pendar lampu asli game.
+        f = Path('engine/gt3r/src/race/lamp_glows.cpp')
+        t = f.read_text(encoding='utf-8')
+        mark = '        for (const CarLampRecord& l : car.lamps->tail) lamp(car, l, l.glow, 1.0f);\n    }\n'
+        assert t.count(mark) == 1, t.count(mark)
+        t = t.replace(mark, mark + r'''    // Ours: a bloom round the lit lamps, as a camera sees them: a small bright core in a wide faint glow. Only a lamp the eye
+            // sees (one ray, through the walls and car bodies) and that is turned its way.
+            int bloomed = 0;
+            for (const Car& car : cars) {
+                if (!car.lamps) continue;
+                std::vector<render::Vec3> done; // lamps a few centimetres apart (a strip of LEDs) bloom as one
+                auto bloom = [&](const CarLampRecord& l, float r_core, float r_wide, float power) {
+                    if (bloomed >= 64 || power <= 0) return;
+                    for (const render::Vec3& p : done) {
+                        const render::Vec3 d = p - l.pos;
+                        if (dot(d, d) < 0.22f * 0.22f) return;
+                    }
+                    const render::Vec3 world = car.model.transform_point(l.pos);
+                    const render::Vec3 v = to_view(view, world);
+                    const float z = -v.z;
+                    if (z <= 0.6f || z > 150.0f) return;
+                    const float top = std::max({l.rgb[0], l.rgb[1], l.rgb[2]});
+                    if (top <= 0) return;
+                    const render::Vec3 axis = xdir(car.model, l.view_axis); // (into the car, against the way it shines)
+                    const render::Vec3 av{dot(render::Vec3{view.at(0, 0), view.at(0, 1), view.at(0, 2)}, axis),
+                                          dot(render::Vec3{view.at(1, 0), view.at(1, 1), view.at(1, 2)}, axis),
+                                          dot(render::Vec3{view.at(2, 0), view.at(2, 1), view.at(2, 2)}, axis)};
+                    const float len = std::sqrt(dot(av, av) * dot(v, v));
+                    const float face = len > 0 ? std::clamp(0.2f + 1.8f * dot(av, v) / len, 0.0f, 1.0f) : 1.0f;
+                    if (face <= 0) return;
+                    if (blocked(eye, world + (eye - world) * std::min(0.5f, 0.3f / z))) return;
+                    done.push_back(l.pos);
+                    ++bloomed;
+                    const float per_m = fr.per_metre(z, rect.h);
+                    const float core = std::clamp(r_core * per_m, 1.5f, rect.h * 0.05f) / per_m;
+                    const float wide = std::clamp(r_wide * per_m, 4.0f, rect.h * 0.17f) / per_m;
+                    const float k = power * face * strength_ / top;
+                    const std::array<float, 3> c{l.rgb[0] * k, l.rgb[1] * k, l.rgb[2] * k};
+                    Flare::add_mesh(Flare::disc_mesh(), b, fr, rect, v.x, v.y, z, core, core, {c[0] * 0.34f, c[1] * 0.34f, c[2] * 0.34f}, 1.0f, 1.0f);
+                    Flare::add_mesh(Flare::disc_mesh(), b, fr, rect, v.x, v.y, z, wide, wide, {c[0] * 0.10f, c[1] * 0.10f, c[2] * 0.10f}, 1.0f, 1.0f);
+                };
+                for (const CarLampRecord& l : car.lamps->head) bloom(l, 0.22f, 0.75f, 1.0f);
+                done.clear();
+                if (car.k > 0)
+                    for (const CarLampRecord& l : car.lamps->brake) bloom(l, 0.18f, 0.55f, l.fade ? car.k : (car.brake_now ? 1.0f : 0.0f));
+                for (const CarLampRecord& l : car.lamps->tail) bloom(l, 0.15f, 0.42f, 0.8f); // (beside a lit brake lamp: one bloom)
+            }
+        ''')
+        f.write_text(t, encoding='utf-8')
+        print('bloom lampu dan pangkal cahaya terpasang')
+        LAMPFX
     - name: Configure (Xcode)
       script: |
         echo "SDKROOT dari mesin: ${SDKROOT:-kosong}"
@@ -6355,6 +6516,7 @@ workflows:
     - *s19
     - *s20
     - *s21
+    - *s22
     - name: "Suara race engineer di Android"
       script: |
         python3 - <<'DROIDVOICE'
@@ -6490,6 +6652,34 @@ workflows:
         sqT1KE8bSp4AIl+NxA1CErRKbpQuj44IgKIBJGcZ/0zT3Lj9LzBNMDEwDQYJYIZIAWUDBAIBBQAEIKf9mtIQg715XEJ1BeacrrrG
         HPOm9r62LKPM1C8XM1J+BBRvJJWe82PtF2JDHbdNKIvfBRwx+wICJxA=
         KEY
+    - name: "Shader lampu untuk Android (Vulkan)"
+      script: |
+        # Vulkan di Android memakai shader yang sudah dikompilasi: kompilasi ulang dua shader lampu depan dengan alat dari NDK.
+        python3 - <<'SPV'
+        import ast, os, re, subprocess, tempfile
+        from pathlib import Path
+        sdk = os.environ.get('ANDROID_SDK_ROOT') or os.environ['ANDROID_HOME']
+        tools = sorted(Path(sdk, 'ndk/27.0.12077973/shader-tools').glob('*/glslc'))
+        assert tools, 'glslc tidak ada di NDK'
+        glslc = tools[0]
+        shaders = Path('engine/gt3r/src/render/shaders')
+        passes = ast.literal_eval(re.search(r'OPT_PASSES = (\[.*?\])', (shaders / 'compile_shaders.py').read_text(), re.S).group(1))
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, flags in (('model_frag_beam', ['-DBEAMS']), ('model_frag_beam_plain', ['-DPLAIN', '-DBEAMS'])):
+                spv, opt = Path(tmp, name + '.spv'), Path(tmp, name + '.opt')
+                subprocess.run([str(glslc), '--target-env=vulkan1.0', *flags, str(shaders / 'model.frag'), '-o', str(spv)], check=True)
+                # Optimasi yang sama seperti developer; kalau spirv-opt di NDK tidak mengenal salah satunya, dipakai yang polos.
+                done = subprocess.run([str(glslc.with_name('spirv-opt')), *passes, str(spv), '-o', str(opt)]).returncode == 0
+                data = (opt if done else spv).read_bytes()
+                rows = '\n'.join('    ' + ', '.join('0x%02x' % c for c in data[i:i + 16]) + ',' for i in range(0, len(data), 16))
+                f = shaders / 'generated' / (name + '.h')
+                t = f.read_text(encoding='utf-8')
+                mark = name + '_spv[] = {\n'
+                a = t.index(mark) + len(mark)
+                b = t.index('\n};', a)
+                f.write_text(t[:a] + rows + t[b:], encoding='utf-8')
+                print(name, len(data), 'byte SPIR-V', 'optimasi' if done else 'polos')
+        SPV
     - name: "Build APK"
       script: |
         set -eo pipefail
