@@ -6293,7 +6293,7 @@ workflows:
                         '-P', 'cmake/ApplyGt3rPatches.cmake'], check=True)
 
         POOL = r'''// Ours: a beam from each headlamp, run into one shape. s: metres beside the middle, z: metres ahead of the lamps,
-        // road: 1 on the ground, where the light starts rounded (a lobe before each lamp, curving away outward) and faded in.
+        // road: 1 on the ground, where the light starts rounded (a lobe before each lamp) and faded in.
         float beam_pool(float s, float z, float road)
         {
             vec2 e = abs(vec2(s - 0.62, s + 0.62));                   // metres from each headlamp's line
@@ -6301,7 +6301,7 @@ workflows:
             float cone = edge.x + edge.y - edge.x * edge.y;
             float wide = max(abs(s) - 0.62, 0.0);
             float mid = clamp(1.0 - s * s * 2.6, 0.0, 1.0);           // between the lamps
-            float start = 0.8 + 0.36 * wide * wide + 0.6 * mid * mid;
+            float start = 0.8 + min(0.3 * wide * wide, 0.5) + 0.6 * mid * mid; // curved at the start only: the sides stay straight
             float rise = clamp((z - start) * 0.5, 0.0, 1.0);
             return cone * mix(1.0, rise * rise * (3.0 - 2.0 * rise), road);
         }
@@ -6331,6 +6331,10 @@ workflows:
                                  * clamp((z - zb - 0.2) * 2.0, 0.0, 1.0);
                     across *= 1.0 - 0.9 * hide;
                 }
+                float at = clamp((s / z + 1.0) * 7.5, 0.0, 15.0); // the wall's 16 rays: -1 to 1 m aside a metre ahead
+                int k = int(min(at, 14.0));
+                float iw = mix(b.wall[i * 4 + k / 4][k % 4], b.wall[i * 4 + (k + 1) / 4][(k + 1) % 4], at - float(k));
+                if (iw > 0.0) across *= 1.0 - clamp((z - 1.0 / iw) * 2.5, 0.0, 1.0); // nothing beyond the wall
                 float cut = clamp((0.05 - y) * (1.0 / 0.055), 0.0, 1.0);
                 float along = clamp((b.info.z - d2) * b.info.w, 0.0, 1.0) / (1.0 + d2 * b.info.y);
                 sum += b.pos[i].w * across * cut * along;
@@ -6352,6 +6356,9 @@ workflows:
         t = source.read_text(encoding='utf-8')
         t, n = re.subn(r'vec3 beam_light\(\)\s*\{.*?\n\}\n', lambda m: glsl, t, flags=re.S)
         assert n == 1, n
+        mark = '    vec4 right[8]; // xyz the car\'s right axis\n'
+        assert t.count(mark) == 1
+        t = t.replace(mark, mark + '    vec4 wall[32]; // ours: per beam 16 values, 1 / metres to a wall\n')
         source.write_text(t, encoding='utf-8')
 
         for name in ('model_frag_beam.h', 'model_frag_beam_plain.h'):
@@ -6362,7 +6369,12 @@ workflows:
                 assert len(a) == 1, (name, start, len(a))
                 b = next(i for i in range(a[0], len(lines)) if lines[i].strip() == '"}\\n"')
                 lines[a[0]:b + 1] = quoted(code)
-            f.write_text('\n'.join(lines), encoding='utf-8')
+            out = '\n'.join(lines)
+            for old, new in (('"    float4 right[8];\\n"\n', '"    float4 wall[32];\\n"\n'),
+                             ('"    highp vec4 right[8];\\n"\n', '"    highp vec4 wall[32];\\n"\n')):
+                assert out.count(old) == 1, (name, old)
+                out = out.replace(old, old + '    ' + new)
+            f.write_text(out, encoding='utf-8')
 
         # Mobil di depan menghalangi cahaya: tiap sorot membawa jarak dan posisi mobil terdekat di depannya.
         def sub(f, old, new):
@@ -6390,6 +6402,50 @@ workflows:
             '            if (b.block_z == 0 || at < b.block_z) b.block_z = at, b.block_x = side;\n'
             '        }\n')
 
+        # Tembok: cahaya berhenti di tembok.
+        sub(view + 'h', '        float block_z = 0, block_x = 0;', '        std::array<float, 16> wall{}; // ours: 1 / the metres to the wall along 16 rays across the beam (0: none)\n        float block_z = 0, block_x = 0;')
+        sub(view + 'cpp', '    float right[DrawOptions::kMaxBeams][4];\n};', '    float right[DrawOptions::kMaxBeams][4];\n    float wall[DrawOptions::kMaxBeams * 4][4]; // ours\n};')
+        sub(view + 'cpp', '        b.pos[k][3] = m.strength;\n', '        b.pos[k][3] = m.strength;\n        std::copy(m.wall.begin(), m.wall.end(), &b.wall[k * 4][0]); // ours\n')
+        sub('src/gt4r/app/race_world.cpp', '    for (const auto& [d, b] : all) out.push_back(b);\n', r'''    for (const auto& [d, b] : all) out.push_back(b);
+            // Ours: the walls in each beam (the road's own, the ones cars hit), so its light stops at them. Along 16 rays fanned across
+            // the beam (-1 to 1 m aside a metre ahead), 1 / the metres ahead to the first wall (0: none).
+            const auto& road = course_->road();
+            static const void* walls_of = nullptr;
+            static std::vector<std::pair<u32, u32>> walls;
+            if (walls_of != road.wall_vertices.data()) walls_of = road.wall_vertices.data(), walls = road.wall_segments();
+            for (render::DrawOptions::Beam& b : out) {
+                const RVec right = render::normalize(render::cross(b.fwd, b.up));
+                const float fl = std::hypot(b.fwd.x, b.fwd.z), rl = std::hypot(right.x, right.z);
+                if (fl < 0.1f || rl < 0.1f) continue;
+                for (const auto& [i0, i1] : walls) {
+                    const auto& a = road.wall_vertices[i0].pos;
+                    const auto& c = road.wall_vertices[i1].pos;
+                    const float ax = a.x - b.pos.x, az = a.z - b.pos.z, cx = c.x - b.pos.x, cz = c.z - b.pos.z;
+                    if (std::min(ax, cx) > 50 || std::max(ax, cx) < -50 || std::min(az, cz) > 50 || std::max(az, cz) < -50) continue;
+                    if (std::fabs(0.5f * (a.y + c.y) - (b.pos.y - 0.65f)) > 2.5f) continue; // (another level: a bridge)
+                    float za = (ax * b.fwd.x + az * b.fwd.z) / fl, sa = (ax * right.x + az * right.z) / rl; // metres ahead and right
+                    float zc = (cx * b.fwd.x + cz * b.fwd.z) / fl, sc = (cx * right.x + cz * right.z) / rl;
+                    const float len = std::hypot(sc - sa, zc - za);
+                    if ((za < 0 && zc < 0) || len < 0.01f) continue;
+                    // Moved 0.4 m away from the lamps (so the wall's own face is lit) and a little longer (no gaps between pieces).
+                    const float us = (sc - sa) / len, uz = (zc - za) / len;
+                    float ns = uz, nz = -us;
+                    if (ns * sa + nz * za < 0) ns = -ns, nz = -nz;
+                    sa += ns * 0.4f - us * 0.15f, za += nz * 0.4f - uz * 0.15f;
+                    sc += ns * 0.4f + us * 0.15f, zc += nz * 0.4f + uz * 0.15f;
+                    for (int k = 0; k < 16; ++k) {
+                        const float x = -1.0f + float(k) * (2.0f / 15.0f);
+                        const float den = (zc - za) * x - (sc - sa);
+                        if (std::fabs(den) < 1e-6f) continue;
+                        const float u = (sa - za * x) / den;
+                        if (u < 0 || u > 1) continue;
+                        const float t = za + u * (zc - za);
+                        if (t > 0.3f) b.wall[size_t(k)] = std::max(b.wall[size_t(k)], 1.0f / t);
+                    }
+                }
+            }
+        ''')
+        # (the shaders' Beams block gets the walls)
         # Bloom: digambar bersama pendar lampu asli game.
         f = Path('engine/gt3r/src/race/lamp_glows.cpp')
         t = f.read_text(encoding='utf-8')
@@ -6441,6 +6497,34 @@ workflows:
         f.write_text(t, encoding='utf-8')
         print('bloom lampu dan pangkal cahaya terpasang')
         LAMPFX
+    - &s23
+      name: "Smarter drivers ga kelamaan"
+      script: |
+        python3 - <<'SMART'
+        # Smarter drivers: latihan mobil lawan sebelum start dibatasi (di HP bisa bermenit-menit, layarnya diam seperti macet).
+        from pathlib import Path
+
+        def sub(f, old, new):
+            p = Path(f)
+            t = p.read_text(encoding='utf-8')
+            assert t.count(old) == 1, (f, old[:80], t.count(old))
+            p.write_text(t.replace(old, new), encoding='utf-8')
+
+        h = 'src/gt4r/sim/ai/pace_practice.h'
+        c = 'src/gt4r/sim/ai/pace_practice.cpp'
+        # Batasnya waktu simulasi (bukan jam), jadi rencananya tetap sama di HP mana pun dan replay tetap cocok.
+        sub(c, 'const double limit = std::max(budget * 2, double(path.lap.host()) / 5.0 * 4);',
+            'const double limit = std::max(420.0, lap_guess * 3.2); // ours: about a quarter of the practice')
+        # Belum sempat ada lap yang dinilai tapi sudah jalan: rencana yang ada dipakai, sedikit lebih pelan.
+        sub(c, '        if (tops.empty()) return nullptr;\n        best = tops[0].second;\n        for (F& v : best.scale) v = v * F(0.97f);\n',
+            '        if (tops.empty() && done < 1) return nullptr;\n'
+            '        best = tops.empty() ? *prof : tops[0].second;\n'
+            '        for (F& v : best.scale) v = v * F(tops.empty() ? 0.94f : 0.97f);\n')
+        sub(c, 'std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);',
+            'std::clamp(std::max(std::thread::hardware_concurrency(), 3u) - 2u, 1u, 4u);')
+        sub(h, 'static constexpr s32 kRules = 1;', 'static constexpr s32 kRules = 2;')
+        print('latihan smarter drivers dipendekkan')
+        SMART
     - name: Configure (Xcode)
       script: |
         echo "SDKROOT dari mesin: ${SDKROOT:-kosong}"
@@ -6517,6 +6601,7 @@ workflows:
     - *s20
     - *s21
     - *s22
+    - *s23
     - name: "Suara race engineer di Android"
       script: |
         python3 - <<'DROIDVOICE'
